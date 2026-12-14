@@ -67,44 +67,44 @@ class AppStyles {
   static TextStyle titleLarge(BuildContext context) => GoogleFonts.outfit(
         fontSize: 24,
         fontWeight: FontWeight.bold,
-        color: AppColors.textPrimary,
+        color: AppColors.textPrimaryOf(context),
         letterSpacing: -0.4,
       );
 
   static TextStyle titleMedium(BuildContext context) => GoogleFonts.outfit(
         fontSize: 18,
         fontWeight: FontWeight.w600,
-        color: AppColors.textPrimary,
+        color: AppColors.textPrimaryOf(context),
         letterSpacing: -0.2,
       );
 
   static TextStyle titleSmall(BuildContext context) => GoogleFonts.inter(
         fontSize: 15,
         fontWeight: FontWeight.w600,
-        color: AppColors.textPrimary,
+        color: AppColors.textPrimaryOf(context),
       );
 
   static TextStyle bodyLarge(BuildContext context) => GoogleFonts.inter(
         fontSize: 15,
         fontWeight: FontWeight.w400,
-        color: AppColors.textPrimary,
+        color: AppColors.textPrimaryOf(context),
       );
 
   static TextStyle bodyMedium(BuildContext context) => GoogleFonts.inter(
         fontSize: 13,
         fontWeight: FontWeight.w400,
-        color: AppColors.textSecondary,
+        color: AppColors.textSecondaryOf(context),
       );
 
   static TextStyle caption(BuildContext context) => GoogleFonts.inter(
         fontSize: 11,
         fontWeight: FontWeight.w500,
-        color: AppColors.textSecondary,
+        color: AppColors.textSecondaryOf(context),
       );
 
   static TextStyle chipText(BuildContext context, {bool isSelected = false}) => GoogleFonts.inter(
         fontSize: 12,
         fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
-        color: isSelected ? Colors.white : AppColors.textSecondary,
+        color: isSelected ? Colors.white : AppColors.textSecondaryOf(context),
       );
 }

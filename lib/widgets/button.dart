@@ -38,8 +38,8 @@ class SimoniButton extends StatelessWidget {
       bg = AppColors.accent;
       fg = Colors.white;
     } else if (isSecondary) {
-      bg = AppColors.primaryLight;
-      fg = AppColors.primary;
+      bg = AppColors.primaryLightOf(context);
+      fg = AppColors.primaryOf(context);
     } else if (isDanger) {
       bg = AppColors.danger;
       fg = Colors.white;

@@ -1,3 +1,5 @@
+import '../../core/utils/geo_payload_helper.dart';
+
 /// Model untuk satu item foto (url + info caption)
 class FotoItem {
   final String url;
@@ -38,8 +40,15 @@ class FotoKendali {
   final double majukeuangan;
   final String syncStatus; // pending_sync, syncing, synced, failed_validation
   final String? syncError;
+  final String? rejectReason;
+  final bool canEdit;
+  final bool canDelete;
   final String? foto1LocalPath;
   final String? foto2LocalPath;
+  final double? lat;
+  final double? lon;
+  final double? gpsAccuracy;
+  final String? capturedAt;
 
   /// Daftar foto dinamis (foto1, foto2, ...) yang diparse dari map `foto` di JSON
   final List<FotoItem> fotoItems;
@@ -54,10 +63,27 @@ class FotoKendali {
     this.majukeuangan = 0.0,
     this.syncStatus = 'synced',
     this.syncError,
+    this.rejectReason,
+    this.canEdit = true,
+    this.canDelete = true,
     this.foto1LocalPath,
     this.foto2LocalPath,
+    this.lat,
+    this.lon,
+    this.gpsAccuracy,
+    this.capturedAt,
     required this.fotoItems,
   });
+
+  bool get isPending {
+    final lower = status.trim().toLowerCase();
+    return lower == 'pending' || lower == 'draft' || lower == 'menunggu';
+  }
+
+  bool get isRejected {
+    final lower = status.trim().toLowerCase();
+    return lower == 'rejected' || lower == 'ditolak';
+  }
 
   factory FotoKendali.fromJson(Map<String, dynamic> json) {
     final List<FotoItem> items = [];
@@ -131,6 +157,13 @@ class FotoKendali {
       majukeuangan: _parseDouble(json['majukeuangan'] ?? json['nilai_keuangan']),
       syncStatus: json['sync_status']?.toString() ?? 'synced',
       syncError: json['sync_error']?.toString(),
+      rejectReason: _parseNullableText(json['reject_reason'] ?? json['alasan_penolakan']),
+      canEdit: json['can_edit'] is bool ? json['can_edit'] as bool : true,
+      canDelete: json['can_delete'] is bool ? json['can_delete'] as bool : true,
+      lat: GeoPayloadHelper.parseNullableDouble(json['lat']),
+      lon: GeoPayloadHelper.parseNullableDouble(json['lon']),
+      gpsAccuracy: GeoPayloadHelper.parseNullableDouble(json['gps_accuracy']),
+      capturedAt: json['captured_at']?.toString(),
       fotoItems: items,
     );
   }
@@ -159,8 +192,15 @@ class FotoKendali {
       majukeuangan: _parseDouble(map['majukeuangan']),
       syncStatus: map['sync_status']?.toString() ?? 'pending_sync',
       syncError: map['sync_error']?.toString(),
+      rejectReason: _parseNullableText(map['reject_reason']),
+      canEdit: map['can_edit'] == null ? true : (map['can_edit'] == 1 || map['can_edit'] == true),
+      canDelete: map['can_delete'] == null ? true : (map['can_delete'] == 1 || map['can_delete'] == true),
       foto1LocalPath: p1,
       foto2LocalPath: p2,
+      lat: GeoPayloadHelper.parseNullableDouble(map['lat']),
+      lon: GeoPayloadHelper.parseNullableDouble(map['lon']),
+      gpsAccuracy: GeoPayloadHelper.parseNullableDouble(map['gps_accuracy']),
+      capturedAt: map['captured_at']?.toString(),
       fotoItems: items,
     );
   }
@@ -177,8 +217,15 @@ class FotoKendali {
       'info2': info2,
       'foto1_local_path': foto1LocalPath ?? foto1Url,
       'foto2_local_path': foto2LocalPath ?? foto2Url,
+      'lat': lat,
+      'lon': lon,
+      'gps_accuracy': gpsAccuracy,
+      'captured_at': capturedAt,
       'sync_status': syncStatus,
       'sync_error': syncError,
+      'reject_reason': rejectReason,
+      'can_edit': canEdit ? 1 : 0,
+      'can_delete': canDelete ? 1 : 0,
       'status_bisnis': status,
       'updated_at': DateTime.now().toIso8601String(),
     };
@@ -197,6 +244,12 @@ class FotoKendali {
 
   /// Caption/info foto kedua
   String get info2 => fotoItems.length > 1 ? fotoItems[1].info : '';
+
+  static String? _parseNullableText(dynamic value) {
+    if (value == null) return null;
+    final trimmed = value.toString().trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
 
   static String sanitizeUrl(String url) {
     if (url.startsWith('//')) {

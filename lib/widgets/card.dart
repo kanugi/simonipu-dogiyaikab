@@ -35,21 +35,27 @@ class SimoniCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final effectiveBorderRadius = BorderRadius.circular(borderRadius);
-    
+    final bool dark = AppColors.isDark(context);
+
     Widget content = Container(
       padding: padding,
       decoration: BoxDecoration(
         color: gradient == null
-            ? (color ?? (isGlass ? AppColors.glassWhite : AppColors.cardBackground))
+            ? (color ??
+                (isGlass
+                    ? (dark ? AppColors.darkGlass : AppColors.glassWhite)
+                    : AppColors.cardOf(context)))
             : null,
         gradient: gradient,
         borderRadius: effectiveBorderRadius,
         border: border ??
             Border.all(
-              color: isGlass ? AppColors.glassBorder : AppColors.borderLight,
+              color: isGlass
+                  ? (dark ? AppColors.darkBorder : AppColors.glassBorder)
+                  : AppColors.borderOf(context),
               width: 0.8,
             ),
-        boxShadow: customShadow ?? AppStyles.cardShadow,
+        boxShadow: customShadow ?? (dark ? const [] : AppStyles.cardShadow),
       ),
       child: child,
     );

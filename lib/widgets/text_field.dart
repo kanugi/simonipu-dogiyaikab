@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import '../core/constants/app_colors.dart';
 
@@ -11,9 +12,11 @@ class SimoniTextField extends StatelessWidget {
   final TextInputType keyboardType;
   final int maxLines;
   final IconData? prefixIcon;
+  final String? prefixText;
   final Widget? suffixIcon;
   final String? Function(String?)? validator;
   final ValueChanged<String>? onChanged;
+  final List<TextInputFormatter>? inputFormatters;
   final bool readOnly;
   final VoidCallback? onTap;
   final String? errorText;
@@ -28,9 +31,11 @@ class SimoniTextField extends StatelessWidget {
     this.keyboardType = TextInputType.text,
     this.maxLines = 1,
     this.prefixIcon,
+    this.prefixText,
     this.suffixIcon,
     this.validator,
     this.onChanged,
+    this.inputFormatters,
     this.readOnly = false,
     this.onTap,
     this.errorText,
@@ -48,7 +53,7 @@ class SimoniTextField extends StatelessWidget {
             style: GoogleFonts.inter(
               fontSize: 13,
               fontWeight: FontWeight.w600,
-              color: AppColors.textPrimary,
+              color: AppColors.textPrimaryOf(context),
             ),
           ),
           const SizedBox(height: 6),
@@ -61,46 +66,62 @@ class SimoniTextField extends StatelessWidget {
           readOnly: readOnly,
           onTap: onTap,
           onChanged: onChanged,
+          inputFormatters: inputFormatters,
           validator: validator,
           style: GoogleFonts.inter(
             fontSize: 14,
             fontWeight: FontWeight.w500,
-            color: AppColors.textPrimary,
+            color: AppColors.textPrimaryOf(context),
           ),
           decoration: InputDecoration(
             hintText: hint,
             hintStyle: GoogleFonts.inter(
               fontSize: 14,
-              color: AppColors.textMuted,
+              color: AppColors.textMutedOf(context),
             ),
             filled: true,
-            fillColor: readOnly ? const Color(0xFFF1F5F9) : Colors.white,
+            fillColor: readOnly
+                ? AppColors.surfaceVariantOf(context)
+                : AppColors.cardOf(context),
             contentPadding: const EdgeInsets.symmetric(
               horizontal: 16,
               vertical: 14,
             ),
             prefixIcon: prefixIcon != null
-                ? Icon(prefixIcon, color: hasError ? AppColors.error : AppColors.primary, size: 20)
+                ? Icon(
+                    prefixIcon,
+                    color: hasError
+                        ? AppColors.error
+                        : AppColors.primaryOf(context),
+                    size: 20,
+                  )
                 : null,
+            prefixText: prefixText,
+            prefixStyle: GoogleFonts.inter(
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+              color: AppColors.textPrimaryOf(context),
+            ),
             suffixIcon: suffixIcon,
             errorText: errorText,
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
               borderSide: BorderSide(
-                color: hasError ? AppColors.error : AppColors.borderLight,
+                color: hasError ? AppColors.error : AppColors.borderOf(context),
               ),
             ),
             enabledBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
               borderSide: BorderSide(
-                color: hasError ? AppColors.error : AppColors.borderLight,
+                color: hasError ? AppColors.error : AppColors.borderOf(context),
                 width: hasError ? 1.5 : 1.0,
               ),
             ),
             focusedBorder: OutlineInputBorder(
               borderRadius: BorderRadius.circular(14),
               borderSide: BorderSide(
-                color: hasError ? AppColors.error : AppColors.primary,
+                color:
+                    hasError ? AppColors.error : AppColors.primaryOf(context),
                 width: 1.5,
               ),
             ),

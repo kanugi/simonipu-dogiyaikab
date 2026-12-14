@@ -46,6 +46,10 @@ class SimoniRepository {
     String? info1,
     String? info2,
     String? clientUuid,
+    double? lat,
+    double? lon,
+    double? gpsAccuracy,
+    String? capturedAt,
   }) async {
     return await _apiService.postInputProgress(
       proyekId: proyekId,
@@ -57,6 +61,10 @@ class SimoniRepository {
       info1: info1,
       info2: info2,
       clientUuid: clientUuid,
+      lat: lat,
+      lon: lon,
+      gpsAccuracy: gpsAccuracy,
+      capturedAt: capturedAt,
     );
   }
 
@@ -69,6 +77,10 @@ class SimoniRepository {
     String? foto2Path,
     String? info1,
     String? info2,
+    double? lat,
+    double? lon,
+    double? gpsAccuracy,
+    String? capturedAt,
   }) async {
     return await _apiService.putEditKendali(
       kendaliId: kendaliId,
@@ -79,6 +91,10 @@ class SimoniRepository {
       foto2Path: foto2Path,
       info1: info1,
       info2: info2,
+      lat: lat,
+      lon: lon,
+      gpsAccuracy: gpsAccuracy,
+      capturedAt: capturedAt,
     );
   }
 
@@ -88,6 +104,14 @@ class SimoniRepository {
 
   Future<bool> isLoggedIn() async {
     return await _sessionManager.isLoggedIn();
+  }
+
+  Future<bool> isSessionExpired() async {
+    return await _sessionManager.isSessionExpired();
+  }
+
+  Future<DateTime?> getLastOnlineAuthAt() async {
+    return await _sessionManager.getLastOnlineAuthAt();
   }
 
   Future<UserModel?> getUser() async {

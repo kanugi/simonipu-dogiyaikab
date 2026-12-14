@@ -6,14 +6,20 @@ import '../../../core/constants/app_colors.dart';
 import '../../../core/constants/app_styles.dart';
 import '../../../core/utils/currency_formatter.dart';
 import '../../../core/utils/date_formatter.dart';
+import '../../../data/models/foto_kendali.dart';
+import '../../../data/models/paket_pekerjaan.dart';
 import '../../../widgets/button.dart';
 import '../../../widgets/card.dart';
-import '../../providers/auth_provider.dart';
+import '../../../widgets/feedback_dialog.dart';
+// Disimpan untuk blok Informasi Koneksi API yang sedang di-comment.
+// import '../../providers/auth_provider.dart';
 import '../../providers/paket_provider.dart';
 import '../../providers/sync_provider.dart';
+import '../edit/edit_kendali_screen.dart';
 
 class SyncQueueScreen extends StatefulWidget {
-  const SyncQueueScreen({super.key});
+  final bool isFromBottomNav;
+  const SyncQueueScreen({super.key, this.isFromBottomNav = false});
 
   @override
   State<SyncQueueScreen> createState() => _SyncQueueScreenState();
@@ -37,73 +43,54 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
     return DateFormatter.formatShortDate(dt);
   }
 
-  void _confirmDelete(BuildContext context, String clientUuid, String namaPaket) {
-    final messenger = ScaffoldMessenger.of(context);
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        backgroundColor: Colors.white,
-        title: Text('Hapus Antrean', style: GoogleFonts.outfit(fontWeight: FontWeight.bold)),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 8.0),
-          child: Text(
-            'Apakah Anda yakin ingin menghapus laporan offline untuk "$namaPaket"? Data yang belum tersinkronisasi akan dihapus permanen.',
-            style: GoogleFonts.inter(fontSize: 13),
-          ),
-        ),
-        actions: [
-          TextButton(
-            child: const Text('Batal'),
-            onPressed: () => Navigator.of(ctx).pop(),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.error),
-            child: const Text('Hapus'),
-            onPressed: () async {
-              Navigator.of(ctx).pop();
-              final syncProvider = Provider.of<SyncProvider>(context, listen: false);
-              final ok = await syncProvider.deleteQueueItem(clientUuid);
-              messenger.showSnackBar(
-                SnackBar(
-                  content: Text(ok ? 'Antrean berhasil dihapus.' : 'Gagal menghapus antrean.'),
-                  backgroundColor: ok ? AppColors.success : AppColors.error,
-                ),
-              );
-            },
-          ),
-        ],
-      ),
+  void _confirmDelete(BuildContext context, String clientUuid, String namaPaket) async {
+    final confirmed = await AppFeedbackDialog.confirm(
+      context,
+      title: 'Hapus Antrean',
+      message:
+          'Apakah Anda yakin ingin menghapus laporan offline untuk "$namaPaket"? Data yang belum tersinkronisasi akan dihapus permanen.',
+      confirmLabel: 'Hapus',
+      cancelLabel: 'Batal',
+      isDanger: true,
+      icon: Icons.delete_outline_rounded,
+    );
+    if (!confirmed || !context.mounted) return;
+
+    final syncProvider = Provider.of<SyncProvider>(context, listen: false);
+    final ok = await syncProvider.deleteQueueItem(clientUuid);
+    if (!context.mounted) return;
+    await AppFeedbackDialog.show(
+      context,
+      type: ok ? AppFeedbackType.success : AppFeedbackType.error,
+      title: ok ? 'Antrean Dihapus' : 'Gagal Menghapus',
+      message: ok
+          ? 'Draf laporan offline berhasil dihapus dari perangkat.'
+          : 'Gagal menghapus antrean. Silakan coba lagi.',
     );
   }
 
   void _retrySingle(BuildContext context, String clientUuid) async {
     final syncProvider = Provider.of<SyncProvider>(context, listen: false);
     final paketProvider = Provider.of<PaketProvider>(context, listen: false);
-    final messenger = ScaffoldMessenger.of(context);
-
-    messenger.showSnackBar(
-      const SnackBar(
-        content: Text('Mencoba mengirimkan data ke server...'),
-        duration: Duration(seconds: 1),
-      ),
-    );
 
     final success = await syncProvider.retrySingleItem(clientUuid);
+    if (!context.mounted) return;
     if (success) {
       await paketProvider.loadPackages();
-      messenger.showSnackBar(
-        const SnackBar(
-          content: Text('Data berhasil disinkronkan ke server!'),
-          backgroundColor: AppColors.success,
-        ),
+      if (!context.mounted) return;
+      await AppFeedbackDialog.show(
+        context,
+        type: AppFeedbackType.success,
+        title: 'Sinkronisasi Berhasil',
+        message: 'Data laporan berhasil dikirim dan diterima oleh server.',
       );
     } else {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(syncProvider.lastErrorMessage ?? 'Gagal sinkronisasi. Cek sinyal internet Anda.'),
-          backgroundColor: AppColors.error,
-        ),
+      await AppFeedbackDialog.show(
+        context,
+        type: AppFeedbackType.error,
+        title: 'Sinkronisasi Gagal',
+        message: syncProvider.lastErrorMessage ??
+            'Gagal sinkronisasi. Pastikan koneksi internet Anda stabil.',
       );
     }
   }
@@ -111,59 +98,58 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
   void _syncAll(BuildContext context) async {
     final syncProvider = Provider.of<SyncProvider>(context, listen: false);
     final paketProvider = Provider.of<PaketProvider>(context, listen: false);
-    final messenger = ScaffoldMessenger.of(context);
-
-    messenger.showSnackBar(
-      const SnackBar(
-        content: Text('Memulai sinkronisasi seluruh antrean...'),
-        duration: Duration(seconds: 1),
-      ),
-    );
 
     final success = await syncProvider.performBiDirectionalSync();
+    if (!context.mounted) return;
     if (success) {
       await paketProvider.loadPackages();
-      messenger.showSnackBar(
-        const SnackBar(
-          content: Text('Seluruh data berhasil disinkronkan ke server!'),
-          backgroundColor: AppColors.success,
-        ),
+      if (!context.mounted) return;
+      await AppFeedbackDialog.show(
+        context,
+        type: AppFeedbackType.success,
+        title: 'Sinkronisasi Selesai',
+        message: 'Seluruh data antrean berhasil disinkronkan ke server.',
       );
     } else {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(syncProvider.lastErrorMessage ?? 'Sinkronisasi gagal. Pastikan terhubung internet.'),
-          backgroundColor: AppColors.error,
-        ),
+      await AppFeedbackDialog.show(
+        context,
+        type: AppFeedbackType.error,
+        title: 'Sinkronisasi Gagal',
+        message: syncProvider.lastErrorMessage ??
+            'Sinkronisasi gagal. Pastikan perangkat terhubung internet.',
       );
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final authProvider = Provider.of<AuthProvider>(context);
+    // Disimpan untuk blok Informasi Koneksi API yang sedang di-comment.
+    // final authProvider = Provider.of<AuthProvider>(context);
     final syncProvider = Provider.of<SyncProvider>(context);
 
     return Scaffold(
-      backgroundColor: AppColors.background,
+      backgroundColor: AppColors.backgroundOf(context),
       appBar: AppBar(
-        backgroundColor: Colors.white,
+        backgroundColor: AppColors.cardOf(context),
         elevation: 0,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded, color: AppColors.textPrimary),
-          onPressed: () => Navigator.of(context).pop(),
-        ),
+        automaticallyImplyLeading: !widget.isFromBottomNav,
+        leading: widget.isFromBottomNav
+            ? null
+            : IconButton(
+                icon: Icon(Icons.arrow_back_rounded, color: AppColors.textPrimaryOf(context)),
+                onPressed: () => Navigator.of(context).pop(),
+              ),
         title: Text(
           'Antrean Sinkronisasi Offline',
           style: GoogleFonts.outfit(
             fontSize: 18,
             fontWeight: FontWeight.bold,
-            color: AppColors.textPrimary,
+            color: AppColors.textPrimaryOf(context),
           ),
         ),
         actions: [
           IconButton(
-            icon: const Icon(Icons.refresh_rounded, color: AppColors.primary),
+            icon: Icon(Icons.refresh_rounded, color: AppColors.primaryOf(context)),
             tooltip: 'Segarkan Antrean',
             onPressed: () => syncProvider.loadSyncQueue(),
           ),
@@ -177,7 +163,9 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
             children: [
               // ── Header Status Card ─────────────────────────────────────────
               IosCard(
-                color: syncProvider.queueCount > 0 ? const Color(0xFFFFFBEB) : AppColors.successBg,
+                color: syncProvider.queueCount > 0
+                    ? AppColors.warningBgOf(context)
+                    : AppColors.successBgOf(context),
                 border: Border.all(
                   color: (syncProvider.queueCount > 0 ? AppColors.warning : AppColors.success).withAlpha(77),
                 ),
@@ -207,26 +195,26 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
                             style: GoogleFonts.outfit(
                               fontSize: 16,
                               fontWeight: FontWeight.bold,
-                              color: syncProvider.queueCount > 0 ? const Color(0xFFB45309) : AppColors.success,
+                              color: syncProvider.queueCount > 0 ? AppColors.warning : AppColors.success,
                             ),
                           ),
                           const SizedBox(height: 2),
-                          // Text(
-                          //   syncProvider.queueCount > 0
-                          //       ? 'Data disimpan lokal di perangkat. Tekan "Sinkronkan Semua" saat ada koneksi internet.'
-                          //       : 'Tidak ada laporan yang tertahan. Perangkat sinkron dengan server.',
-                          //   style: GoogleFonts.inter(
-                          //     fontSize: 12,
-                          //     color: AppColors.textSecondary,
-                          //   ),
-                          // ),
+                          Text(
+                            syncProvider.autoSyncEnabled
+                                ? 'Mode Sinkronisasi: Otomatis saat online'
+                                : 'Mode Sinkronisasi: Manual',
+                            style: GoogleFonts.inter(
+                              fontSize: 12,
+                              color: AppColors.textSecondaryOf(context),
+                            ),
+                          ),
                           if (syncProvider.lastSyncTime != null && syncProvider.lastSyncTime!.isNotEmpty) ...[
                             const SizedBox(height: 6),
                             Text(
                               'Terakhir Sync: ${_formatDate(syncProvider.lastSyncTime)}',
                               style: GoogleFonts.robotoMono(
                                 fontSize: 10,
-                                color: AppColors.textSecondary,
+                                color: AppColors.textSecondaryOf(context),
                               ),
                             ),
                           ],
@@ -260,28 +248,40 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
               if (syncProvider.queueCount == 0)
                 _buildEmptyState()
               else
-                ...syncProvider.unsyncedItems.map((item) => _buildQueueItemCard(context, item, syncProvider.isSyncing)),
+                ...syncProvider.unsyncedItems.map(
+                  (item) => _buildQueueItemCard(
+                    context,
+                    item,
+                    syncProvider.isSyncing,
+                    autoSyncEnabled: syncProvider.autoSyncEnabled,
+                  ),
+                ),
 
               const SizedBox(height: 24),
 
               // ── Info Server & Environment ──────────────────────────────────
-              SimoniCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Informasi Koneksi API',
-                      style: GoogleFonts.outfit(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
-                    ),
-                    const Divider(height: 16),
-                    _buildInfoRow('Endpoint API', authProvider.baseUrl),
-                    const SizedBox(height: 8),
-                    _buildInfoRow('Status Autentikasi', authProvider.isLoggedIn ? 'Aktif (Bearer Token)' : 'Belum Login'),
-                    const SizedBox(height: 8),
-                    _buildInfoRow('Engine Sinkronisasi', 'Bi-Directional PUSH & PULL (/api/v1/sync)'),
-                  ],
-                ),
-              ),
+              // SimoniCard(
+              //   child: Column(
+              //     crossAxisAlignment: CrossAxisAlignment.start,
+              //     children: [
+              //       Text(
+              //         'Informasi Koneksi API',
+              //         style: GoogleFonts.outfit(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
+              //       ),
+              //       const Divider(height: 16),
+              //       _buildInfoRow('Endpoint API', authProvider.baseUrl),
+              //       const SizedBox(height: 8),
+              //       _buildInfoRow('Status Autentikasi', authProvider.isLoggedIn ? 'Aktif (Bearer Token)' : 'Belum Login'),
+              //       const SizedBox(height: 8),
+              //       _buildInfoRow(
+              //         'Status Jaringan & Auto-Sync',
+              //         syncProvider.isOnline ? 'Online (Auto-Sync Aktif)' : 'Luring (Menunggu Sinyal)',
+              //       ),
+              //       const SizedBox(height: 8),
+              //       _buildInfoRow('Engine Sinkronisasi', 'Bi-Directional PUSH & PULL (/api/v1/sync)'),
+              //     ],
+              //   ),
+              // ),
             ],
           ),
         ),
@@ -293,9 +293,9 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 20),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: AppColors.cardOf(context),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: AppColors.borderLight),
+        border: Border.all(color: AppColors.borderOf(context)),
       ),
       child: Center(
         child: Column(
@@ -303,10 +303,10 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
             Container(
               padding: const EdgeInsets.all(16),
               decoration: BoxDecoration(
-                color: AppColors.primaryLight,
+                color: AppColors.primaryLightOf(context),
                 shape: BoxShape.circle,
               ),
-              child: const Icon(Icons.inbox_rounded, size: 36, color: AppColors.primary),
+              child: Icon(Icons.inbox_rounded, size: 36, color: AppColors.primaryOf(context)),
             ),
             const SizedBox(height: 12),
             Text(
@@ -314,7 +314,7 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
               style: GoogleFonts.outfit(
                 fontSize: 16,
                 fontWeight: FontWeight.bold,
-                color: AppColors.textPrimary,
+                color: AppColors.textPrimaryOf(context),
               ),
             ),
             const SizedBox(height: 4),
@@ -333,7 +333,12 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
     );
   }
 
-  Widget _buildQueueItemCard(BuildContext context, Map<String, dynamic> item, bool isSyncingGlobal) {
+  Widget _buildQueueItemCard(
+    BuildContext context,
+    Map<String, dynamic> item,
+    bool isSyncingGlobal, {
+    required bool autoSyncEnabled,
+  }) {
     final clientUuid = item['client_uuid']?.toString() ?? '';
     final namaPaket = item['nama_paket']?.toString() ?? 'Paket #${item['proyekid']}';
     final majufreal = (item['majufreal'] is num) ? (item['majufreal'] as num).toDouble() : 0.0;
@@ -344,25 +349,31 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
     final syncStatus = item['sync_status']?.toString() ?? 'pending_sync';
     final syncError = item['sync_error']?.toString();
     final createdAt = item['created_at']?.toString() ?? '';
+    final int kendaliId =
+        item['kendaliid'] is num ? (item['kendaliid'] as num).toInt() : 0;
 
     final isFailed = syncStatus == 'failed_validation';
+    final isCurrentlyUploading = isSyncingGlobal && !isFailed;
+    final int proyekId = item['proyekid'] is num ? (item['proyekid'] as num).toInt() : 0;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: AppColors.cardOf(context),
         borderRadius: BorderRadius.circular(14),
         border: Border.all(
-          color: isFailed ? AppColors.error.withAlpha(100) : const Color(0xFFE5E5EA),
+          color: isFailed ? AppColors.error.withAlpha(100) : AppColors.borderOf(context),
           width: isFailed ? 1.2 : 0.8,
         ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withAlpha(10),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
+        boxShadow: AppColors.isDark(context)
+            ? const []
+            : [
+                BoxShadow(
+                  color: Colors.black.withAlpha(10),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
+                ),
+              ],
       ),
       child: Padding(
         padding: const EdgeInsets.all(14.0),
@@ -382,16 +393,19 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
                         style: GoogleFonts.outfit(
                           fontSize: 15,
                           fontWeight: FontWeight.bold,
-                          color: AppColors.textPrimary,
+                          color: AppColors.textPrimaryOf(context),
                         ),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      if (createdAt.isNotEmpty) ...[
+                      if (createdAt.isNotEmpty || kendaliId > 0) ...[
                         const SizedBox(height: 2),
                         Text(
-                          _formatDate(createdAt),
-                          style: GoogleFonts.inter(fontSize: 11, color: AppColors.textSecondary),
+                          [
+                            if (kendaliId > 0) 'Revisi Kendali #$kendaliId',
+                            if (createdAt.isNotEmpty) _formatDate(createdAt),
+                          ].join(' • '),
+                          style: GoogleFonts.inter(fontSize: 11, color: AppColors.textSecondaryOf(context)),
                         ),
                       ],
                     ],
@@ -401,27 +415,39 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                   decoration: BoxDecoration(
-                    color: isFailed ? AppColors.errorBg : const Color(0xFFFFFBEB),
+                    color: isCurrentlyUploading
+                        ? AppColors.infoBgOf(context)
+                        : (isFailed ? AppColors.errorBgOf(context) : AppColors.warningBgOf(context)),
                     borderRadius: BorderRadius.circular(6),
                     border: Border.all(
-                      color: isFailed ? AppColors.error.withAlpha(80) : AppColors.warning.withAlpha(80),
+                      color: isCurrentlyUploading
+                          ? AppColors.info.withAlpha(80)
+                          : (isFailed ? AppColors.error.withAlpha(80) : AppColors.warning.withAlpha(80)),
                     ),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
-                        isFailed ? Icons.error_rounded : Icons.schedule_rounded,
+                        isCurrentlyUploading
+                            ? Icons.cloud_upload_rounded
+                            : (isFailed ? Icons.error_rounded : Icons.schedule_rounded),
                         size: 11,
-                        color: isFailed ? AppColors.error : AppColors.warning,
+                        color: isCurrentlyUploading
+                            ? AppColors.info
+                            : (isFailed ? AppColors.error : AppColors.warning),
                       ),
                       const SizedBox(width: 4),
                       Text(
-                        isFailed ? 'Gagal Validasi' : 'Menunggu Sync',
+                        isCurrentlyUploading
+                            ? 'Sedang Mengunggah...'
+                            : (isFailed ? 'Gagal Validasi' : 'Menunggu Sync'),
                         style: GoogleFonts.inter(
                           fontSize: 11,
                           fontWeight: FontWeight.w600,
-                          color: isFailed ? AppColors.error : const Color(0xFFB45309),
+                          color: isCurrentlyUploading
+                              ? AppColors.info
+                              : (isFailed ? AppColors.error : AppColors.warning),
                         ),
                       ),
                     ],
@@ -436,7 +462,7 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: const Color(0xFFF9F9FB),
+                color: AppColors.surfaceVariantOf(context),
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Row(
@@ -445,21 +471,21 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Progres Fisik', style: GoogleFonts.inter(fontSize: 10, color: AppColors.textSecondary)),
+                        Text('Kemajuan', style: GoogleFonts.inter(fontSize: 10, color: AppColors.textSecondaryOf(context))),
                         Text('${majufreal.toStringAsFixed(1)}%',
-                            style: GoogleFonts.outfit(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.primary)),
+                            style: GoogleFonts.outfit(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.primaryOf(context))),
                       ],
                     ),
                   ),
-                  Container(width: 1, height: 26, color: const Color(0xFFE5E5EA)),
+                  Container(width: 1, height: 26, color: AppColors.borderOf(context)),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Nominal Tagihan', style: GoogleFonts.inter(fontSize: 10, color: AppColors.textSecondary)),
+                        Text('Nominal Tagihan', style: GoogleFonts.inter(fontSize: 10, color: AppColors.textSecondaryOf(context))),
                         Text(CurrencyFormatter.format(majukeuangan),
-                            style: GoogleFonts.robotoMono(fontSize: 13, fontWeight: FontWeight.bold, color: AppColors.textPrimary)),
+                            style: GoogleFonts.robotoMono(fontSize: 13, fontWeight: FontWeight.bold, color: AppColors.textPrimaryOf(context))),
                       ],
                     ),
                   ),
@@ -471,7 +497,7 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
               const SizedBox(height: 8),
               Text(
                 'Catatan: $keterangan',
-                style: GoogleFonts.inter(fontSize: 12, color: AppColors.textSecondary, fontStyle: FontStyle.italic),
+                style: GoogleFonts.inter(fontSize: 12, color: AppColors.textSecondaryOf(context), fontStyle: FontStyle.italic),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -514,30 +540,38 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
 
             const Divider(height: 20),
 
-            // Tombol Aksi (Coba Lagi & Hapus)
+            // Tombol Aksi (Edit, Hapus Draf, & Kirim Ulang)
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
+                TextButton.icon(
+                  icon: const Icon(Icons.edit_rounded, size: 14, color: AppColors.primary),
+                  label: Text('Edit', style: GoogleFonts.inter(fontSize: 12, color: AppColors.primary)),
+                  onPressed: isSyncingGlobal ? null : () => _editQueueItem(context, item, proyekId),
+                ),
+                const SizedBox(width: 4),
                 // Tombol Hapus
                 TextButton.icon(
                   icon: const Icon(Icons.delete_outline_rounded, size: 14, color: AppColors.error),
                   label: Text('Hapus Draf', style: GoogleFonts.inter(fontSize: 12, color: AppColors.error)),
                   onPressed: isSyncingGlobal ? null : () => _confirmDelete(context, clientUuid, namaPaket),
                 ),
-                const SizedBox(width: 8),
-                // Tombol Coba Kirim Ulang
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    foregroundColor: Colors.white,
-                    elevation: 0,
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                // Tombol Kirim Ulang (hanya tampil jika gagal validasi atau mode sinkronisasi Manual)
+                if (isFailed || !autoSyncEnabled) ...[
+                  const SizedBox(width: 8),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.primary,
+                      foregroundColor: Colors.white,
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                    icon: const Icon(Icons.refresh_rounded, size: 14),
+                    label: Text('Kirim Ulang', style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.bold)),
+                    onPressed: isSyncingGlobal ? null : () => _retrySingle(context, clientUuid),
                   ),
-                  icon: const Icon(Icons.refresh_rounded, size: 14),
-                  label: Text('Kirim Ulang', style: GoogleFonts.inter(fontSize: 12, fontWeight: FontWeight.bold)),
-                  onPressed: isSyncingGlobal ? null : () => _retrySingle(context, clientUuid),
-                ),
+                ],
               ],
             ),
           ],
@@ -546,38 +580,94 @@ class _SyncQueueScreenState extends State<SyncQueueScreen> {
     );
   }
 
+  Future<void> _editQueueItem(
+    BuildContext context,
+    Map<String, dynamic> item,
+    int proyekId,
+  ) async {
+    final paketProvider = Provider.of<PaketProvider>(context, listen: false);
+    final syncProvider = Provider.of<SyncProvider>(context, listen: false);
+    final PaketPekerjaan pkg =
+        (await paketProvider.getPaketDetail(proyekId)) ??
+        PaketPekerjaan(
+          id: proyekId,
+          kodePaket: 'PKT-$proyekId',
+          namaPaket: item['nama_paket']?.toString() ?? 'Paket #$proyekId',
+          tahunAnggaran: '',
+          nilaiKontrak: 0,
+          rekanan: '',
+          kegiatan: '',
+          bidang: '',
+        );
+
+    final kendaliItem = FotoKendali.fromLocalMap(item);
+    if (!context.mounted) return;
+    final updated = await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => EditKendaliScreen(
+          package: pkg,
+          kendaliItem: kendaliItem,
+        ),
+      ),
+    );
+    if (updated == true) {
+      await syncProvider.loadSyncQueue();
+    }
+  }
+
   Widget _buildPhotoThumb(String filePath, String label) {
+    final bool isNetwork =
+        filePath.startsWith('http://') || filePath.startsWith('https://');
     final file = File(filePath);
-    final exists = file.existsSync();
+    final exists = !isNetwork && file.existsSync();
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: Container(
         width: 64,
         height: 64,
-        color: const Color(0xFFF2F2F7),
+        color: AppColors.surfaceVariantOf(context),
         child: exists
             ? Image.file(file, fit: BoxFit.cover)
-            : Center(
-                child: Text(label, style: GoogleFonts.inter(fontSize: 9, color: AppColors.textSecondary)),
-              ),
+            : (isNetwork
+                ? Image.network(
+                    filePath,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => Center(
+                      child: Text(
+                        label,
+                        style: GoogleFonts.inter(
+                            fontSize: 9,
+                            color: AppColors.textSecondaryOf(context)),
+                      ),
+                    ),
+                  )
+                : Center(
+                    child: Text(
+                      label,
+                      style: GoogleFonts.inter(
+                          fontSize: 9,
+                          color: AppColors.textSecondaryOf(context)),
+                    ),
+                  )),
       ),
     );
   }
 
-  Widget _buildInfoRow(String label, String value) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Text(label, style: GoogleFonts.inter(fontSize: 12, color: AppColors.textSecondary)),
-        Flexible(
-          child: Text(
-            value,
-            style: GoogleFonts.robotoMono(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-      ],
-    );
-  }
+  // Disimpan untuk blok Informasi Koneksi API yang sedang di-comment.
+  // Widget _buildInfoRow(String label, String value) {
+  //   return Row(
+  //     mainAxisAlignment: MainAxisAlignment.spaceBetween,
+  //     children: [
+  //       Text(label, style: GoogleFonts.inter(fontSize: 12, color: AppColors.textSecondary)),
+  //       Flexible(
+  //         child: Text(
+  //           value,
+  //           style: GoogleFonts.robotoMono(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textPrimary),
+  //           overflow: TextOverflow.ellipsis,
+  //         ),
+  //       ),
+  //     ],
+  //   );
+  // }
 }

@@ -35,7 +35,6 @@ dependencies:
   # Use with the CupertinoIcons class for iOS styxle icons.
   cupertino_icons: ^1.0.8
   provider: ^6.1.2
-  sqflite: ^2.3.2
   path: ^1.9.0
   shared_preferences: ^2.2.3
   image_picker: ^1.1.2
@@ -47,6 +46,9 @@ dependencies:
   path_provider: ^2.1.6
   image: ^4.5.4
   permission_handler: ^11.3.1
+  sqflite_sqlcipher: ^3.4.1
+  flutter_secure_storage: ^11.2.0
+  connectivity_plus: ^7.3.2
 
 
 dev_dependencies:
@@ -69,6 +71,7 @@ flutter:
   assets:
     - assets/Lambang_Kabupaten_Dogiyai.gif
     - assets/logo-simoni-pu.png
+    - assets/logo-pupr-dogiyai.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:
