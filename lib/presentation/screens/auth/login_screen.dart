@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -7,6 +8,7 @@ import '../../../core/constants/app_styles.dart';
 import '../../../data/datasources/session_manager.dart';
 import '../../../widgets/button.dart';
 import '../../../widgets/card.dart';
+import '../../../widgets/feedback_dialog.dart';
 import '../../../widgets/text_field.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/paket_provider.dart';
@@ -20,7 +22,7 @@ class LoginScreen extends StatefulWidget {
 
 class _LoginScreenState extends State<LoginScreen> {
   final _formKey = GlobalKey<FormState>();
-  final _usernameController = TextEditingController(text: 'roki');
+  final _usernameController = TextEditingController();
   final _passwordController = TextEditingController();
   bool _obscurePassword = true;
   String? _loginErrorMessage;
@@ -67,17 +69,18 @@ class _LoginScreenState extends State<LoginScreen> {
               lowerMsg.contains('kredensial') ||
               lowerMsg.contains('periksa username');
 
+          final String displayMsg = isCredentialError
+              ? 'Kombinasi Username dan Kata Sandi tidak sesuai. Silakan periksa kembali akun Anda.'
+              : (rawMsg.isNotEmpty
+                  ? rawMsg
+                  : 'Kombinasi Username dan Kata Sandi tidak sesuai.');
+
           setState(() {
             _hasLoginError = true;
-            _loginErrorMessage = isCredentialError
-                ? 'Kombinasi Username dan Kata Sandi tidak sesuai. Silahkan periksa kembali akun Anda.'
-                : (rawMsg.isNotEmpty ? rawMsg : 'Kombinasi Username dan Kata Sandi tidak sesuai.');
+            _loginErrorMessage = displayMsg;
           });
 
-          // Jika terjadi error jaringan/koneksi server, tampilkan dialog error detail
-          if (!isCredentialError && rawMsg.isNotEmpty) {
-            _showErrorDialog(rawMsg);
-          }
+          _showErrorDialog(displayMsg);
         }
       } catch (e) {
         if (mounted) {
@@ -92,40 +95,12 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _showErrorDialog(String message) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        backgroundColor: Colors.white,
-        title: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(8),
-              decoration: const BoxDecoration(
-                color: AppColors.errorBg,
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(Icons.error_outline_rounded, color: AppColors.error, size: 22),
-            ),
-            const SizedBox(width: 10),
-            Text('Gagal Login', style: GoogleFonts.outfit(fontWeight: FontWeight.bold, fontSize: 18)),
-          ],
-        ),
-        content: Text(
-          message,
-          style: GoogleFonts.inter(fontSize: 13, color: AppColors.textSecondary),
-        ),
-        actions: [
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: AppColors.primary,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-            ),
-            child: const Text('Tutup'),
-            onPressed: () => Navigator.of(ctx).pop(),
-          ),
-        ],
-      ),
+    AppFeedbackDialog.show(
+      context,
+      type: AppFeedbackType.error,
+      title: 'Gagal Login',
+      message: message,
+      buttonLabel: 'Tutup',
     );
   }
 
@@ -134,7 +109,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
     showModalBottomSheet(
       context: context,
-      backgroundColor: Colors.white,
+      backgroundColor: AppColors.cardOf(context),
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
@@ -151,7 +126,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   width: 40,
                   height: 4,
                   decoration: BoxDecoration(
-                    color: AppColors.borderMedium,
+                    color: AppColors.borderOf(ctx),
                     borderRadius: BorderRadius.circular(2),
                   ),
                 ),
@@ -160,12 +135,12 @@ class _LoginScreenState extends State<LoginScreen> {
 
               Text(
                 'Pilih Server Environment',
-                style: GoogleFonts.outfit(fontSize: 18, fontWeight: FontWeight.bold, color: AppColors.textPrimary),
+                style: GoogleFonts.outfit(fontSize: 18, fontWeight: FontWeight.bold, color: AppColors.textPrimaryOf(ctx)),
               ),
               const SizedBox(height: 4),
               Text(
                 'Pilih server API yang akan digunakan untuk proses login dan sinkronisasi data.',
-                style: GoogleFonts.inter(fontSize: 12, color: AppColors.textSecondary),
+                style: GoogleFonts.inter(fontSize: 12, color: AppColors.textSecondaryOf(ctx)),
               ),
               const SizedBox(height: 16),
 
@@ -174,14 +149,20 @@ class _LoginScreenState extends State<LoginScreen> {
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(14),
                   side: BorderSide(
-                    color: currentUrl == SessionManager.defaultBaseUrl ? AppColors.primary : AppColors.borderLight,
+                    color: currentUrl == SessionManager.defaultBaseUrl
+                        ? AppColors.primaryOf(ctx)
+                        : AppColors.borderOf(ctx),
                     width: currentUrl == SessionManager.defaultBaseUrl ? 1.5 : 1,
                   ),
                 ),
-                tileColor: currentUrl == SessionManager.defaultBaseUrl ? AppColors.primaryLight : Colors.white,
+                tileColor: currentUrl == SessionManager.defaultBaseUrl
+                    ? AppColors.primaryLightOf(ctx)
+                    : AppColors.cardOf(ctx),
                 leading: Icon(
                   Icons.cloud_rounded,
-                  color: currentUrl == SessionManager.defaultBaseUrl ? AppColors.primary : AppColors.textSecondary,
+                  color: currentUrl == SessionManager.defaultBaseUrl
+                      ? AppColors.primaryOf(ctx)
+                      : AppColors.textSecondaryOf(ctx),
                 ),
                 title: Text(
                   'Server Utama (Production)',
@@ -189,7 +170,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 ),
                 subtitle: const Text('simoni-pu.dogiyaikab.go.id', style: TextStyle(fontSize: 12)),
                 trailing: currentUrl == SessionManager.defaultBaseUrl
-                    ? const Icon(Icons.check_circle_rounded, color: AppColors.primary)
+                    ? Icon(Icons.check_circle_rounded, color: AppColors.primaryOf(ctx))
                     : null,
                 onTap: () async {
                   Navigator.of(ctx).pop();
@@ -213,20 +194,31 @@ class _LoginScreenState extends State<LoginScreen> {
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(14),
                   side: BorderSide(
-                    color: currentUrl == SessionManager.localBaseUrl ? AppColors.accent : AppColors.borderLight,
+                    color: currentUrl == SessionManager.localBaseUrl
+                        ? AppColors.accent
+                        : AppColors.borderOf(ctx),
                     width: currentUrl == SessionManager.localBaseUrl ? 1.5 : 1,
                   ),
                 ),
-                tileColor: currentUrl == SessionManager.localBaseUrl ? AppColors.accentLight : Colors.white,
+                tileColor: currentUrl == SessionManager.localBaseUrl
+                    ? AppColors.accentLightOf(ctx)
+                    : AppColors.cardOf(ctx),
                 leading: Icon(
                   Icons.developer_mode_rounded,
-                  color: currentUrl == SessionManager.localBaseUrl ? AppColors.accent : AppColors.textSecondary,
+                  color: currentUrl == SessionManager.localBaseUrl
+                      ? AppColors.accent
+                      : AppColors.textSecondaryOf(ctx),
                 ),
                 title: Text(
                   'Server Lokal (Development)',
                   style: GoogleFonts.inter(fontWeight: FontWeight.bold, fontSize: 14),
                 ),
-                subtitle: const Text('simoni-pu.khel.my.id', style: TextStyle(fontSize: 12)),
+                subtitle: Text(
+                  SessionManager.localBaseUrl,
+                  style: const TextStyle(fontSize: 12),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
                 trailing: currentUrl == SessionManager.localBaseUrl
                     ? const Icon(Icons.check_circle_rounded, color: AppColors.accent)
                     : null,
@@ -270,16 +262,22 @@ class _LoginScreenState extends State<LoginScreen> {
             // ── 1. Base Gradient Canvas Background ──────────────────────────
             Positioned.fill(
               child: Container(
-                decoration: const BoxDecoration(
+                decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    colors: [
-                      Color(0xFFEBF2F7), // Soft cool grey-blue
-                      Color(0xFFF8FAFC), // Slate 50
-                      Color(0xFFF1F5F9), // Slate 100
-                    ],
-                    stops: [0.0, 0.45, 1.0],
+                    colors: AppColors.isDark(context)
+                        ? const [
+                            Color(0xFF0B1325),
+                            Color(0xFF0F172A),
+                            Color(0xFF1E293B),
+                          ]
+                        : const [
+                            Color(0xFFEBF2F7), // Soft cool grey-blue
+                            Color(0xFFF8FAFC), // Slate 50
+                            Color(0xFFF1F5F9), // Slate 100
+                          ],
+                    stops: const [0.0, 0.45, 1.0],
                   ),
                 ),
               ),
@@ -289,7 +287,9 @@ class _LoginScreenState extends State<LoginScreen> {
             Positioned.fill(
               child: CustomPaint(
                 painter: _DotGridPainter(
-                  dotColor: AppColors.primary.withAlpha(12),
+                  dotColor: AppColors.isDark(context)
+                      ? Colors.white.withAlpha(14)
+                      : AppColors.primary.withAlpha(12),
                   spacing: 24.0,
                 ),
               ),
@@ -465,19 +465,22 @@ class _LoginScreenState extends State<LoginScreen> {
                         padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 4.0),
                         child: Column(
                           children: [
-                            // Top Bar: Tombol Settings Icon Gerigi di Kanan Atas
-                            Align(
-                              alignment: Alignment.topRight,
-                              child: IconButton(
-                                icon: const Icon(
-                                  Icons.settings_outlined,
-                                  color: Colors.white,
-                                  size: 24,
+                            // Top Bar: Tombol Settings Icon Gerigi (hanya aktif pada mode debug)
+                            if (kDebugMode)
+                              Align(
+                                alignment: Alignment.topRight,
+                                child: IconButton(
+                                  icon: const Icon(
+                                    Icons.settings_outlined,
+                                    color: Colors.white,
+                                    size: 24,
+                                  ),
+                                  tooltip: 'Pengaturan Server API',
+                                  onPressed: () => _showServerConfigDialog(context, authProvider),
                                 ),
-                                tooltip: 'Pengaturan Server API',
-                                onPressed: () => _showServerConfigDialog(context, authProvider),
-                              ),
-                            ),
+                              )
+                            else
+                              const SizedBox(height: 24),
 
                             const SizedBox(height: 4),
 
@@ -571,7 +574,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   style: GoogleFonts.outfit(
                     fontSize: 18,
                     fontWeight: FontWeight.bold,
-                    color: AppColors.textPrimary,
+                    color: AppColors.textPrimaryOf(context),
                   ),
                 ),
               ],
@@ -588,6 +591,47 @@ class _LoginScreenState extends State<LoginScreen> {
             //   ),
             // ),
             const SizedBox(height: 18),
+
+            // Alert Banner Sesi Kedaluwarsa / Terkunci
+            if (authProvider.sessionNotice != null && _loginErrorMessage == null) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 18),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: AppColors.warningBg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppColors.warning.withAlpha(100), width: 1),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(top: 1),
+                      child: Icon(Icons.lock_clock_rounded, color: AppColors.warning, size: 20),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        authProvider.sessionNotice!,
+                        style: GoogleFonts.inter(
+                          fontSize: 12,
+                          color: const Color(0xFF92400E),
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                    InkWell(
+                      onTap: authProvider.clearSessionNotice,
+                      borderRadius: BorderRadius.circular(12),
+                      child: const Padding(
+                        padding: EdgeInsets.all(2),
+                        child: Icon(Icons.close_rounded, size: 16, color: Color(0xFF92400E)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
 
             // Alert Banner Kondisi Gagal Login
             if (_loginErrorMessage != null) ...[
@@ -699,10 +743,10 @@ class _LoginScreenState extends State<LoginScreen> {
 
             SimoniButton(
               label: 'Masuk',
-              isLoading: authProvider.isLoading,
+              isLoading: authProvider.isLoggingIn,
               // icon: Icons.login_rounded,
               gradient: AppColors.headerGradient,
-              onPressed: _handleLogin,
+              onPressed: authProvider.isLoggingIn ? null : _handleLogin,
             ),
           ],
         ),
@@ -719,7 +763,7 @@ class _LoginScreenState extends State<LoginScreen> {
           textAlign: TextAlign.center,
           style: GoogleFonts.inter(
             fontSize: 11,
-            color: AppColors.textMuted,
+            color: AppColors.textMutedOf(context),
             height: 1.4,
           ),
         ),
@@ -727,16 +771,16 @@ class _LoginScreenState extends State<LoginScreen> {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           decoration: BoxDecoration(
-            color: AppColors.surfaceVariant,
+            color: AppColors.surfaceVariantOf(context),
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: AppColors.borderLight, width: 0.6),
+            border: Border.all(color: AppColors.borderOf(context), width: 0.6),
           ),
           child: Text(
             'v1.0.0',
             style: GoogleFonts.inter(
               fontSize: 10,
               fontWeight: FontWeight.w500,
-              color: AppColors.textSecondary,
+              color: AppColors.textSecondaryOf(context),
             ),
           ),
         ),

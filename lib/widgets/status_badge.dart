@@ -38,12 +38,16 @@ class StatusBadge extends StatelessWidget {
               Icon(icon, size: 12, color: color),
               const SizedBox(width: 4),
             ],
-            Text(
-              customLabel!,
-              style: GoogleFonts.inter(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: color,
+            Flexible(
+              child: Text(
+                customLabel!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.inter(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
               ),
             ),
           ],

@@ -20,14 +20,25 @@ class UserModel {
   });
 
   factory UserModel.fromJson(Map<String, dynamic> json) {
+    final namaStr = (json['nama'] as String?)?.trim() ?? '';
+    final nameStr = (json['name'] as String?)?.trim() ?? '';
+    final usernameStr = (json['username'] as String?)?.trim() ?? '';
+    final resolvedNama = namaStr.isNotEmpty
+        ? namaStr
+        : (nameStr.isNotEmpty ? nameStr : usernameStr);
+
+    final int statusVal = json['status'] as int? ?? 0;
+
     return UserModel(
       id: json['id'] as int? ?? 0,
-      nama: json['nama'] as String? ?? '',
-      username: json['username'] as String? ?? '',
-      status: json['status'] as int? ?? 0,
+      nama: resolvedNama,
+      username: usernameStr,
+      status: statusVal,
       source: json['source'] as String? ?? 'user',
       idRekanan: json['id_rekanan'] as int? ?? 0,
-      canWrite: json['can_write'] as bool? ?? false,
+      canWrite: json['can_write'] is bool
+          ? json['can_write'] as bool
+          : (statusVal == 4 || statusVal == 5),
       canVerify: json['can_verify'] as bool? ?? false,
     );
   }

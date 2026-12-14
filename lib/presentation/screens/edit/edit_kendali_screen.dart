@@ -1,20 +1,26 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:geolocator/geolocator.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:provider/provider.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../../core/utils/currency_formatter.dart';
+import '../../../core/utils/date_formatter.dart';
+import '../../../core/utils/geo_payload_helper.dart';
 import '../../../core/utils/geotagging_service.dart';
+import '../../../core/utils/gps_location_helper.dart';
 import '../../../core/utils/permission_service.dart';
 import '../../../data/models/foto_kendali.dart';
 import '../../../data/models/paket_pekerjaan.dart';
 import '../../../widgets/button.dart';
 import '../../../widgets/card.dart';
+import '../../../widgets/feedback_dialog.dart';
+import '../../../widgets/kendali_form_helpers.dart';
 import '../../../widgets/text_field.dart';
 import '../../../widgets/watermark_preview.dart';
+import '../../providers/auth_provider.dart';
 import '../../providers/paket_provider.dart';
+import '../../providers/sync_provider.dart';
 
 class EditKendaliScreen extends StatefulWidget {
   final PaketPekerjaan package;
@@ -32,6 +38,7 @@ class EditKendaliScreen extends StatefulWidget {
 
 class _EditKendaliScreenState extends State<EditKendaliScreen> {
   final _formKey = GlobalKey<FormState>();
+  late PaketPekerjaan _package;
   late double _progresFisik;
   final TextEditingController _progresTextController = TextEditingController();
   final TextEditingController _keuanganTextController = TextEditingController();
@@ -44,38 +51,70 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
   bool _foto1Watermarked = false;
   bool _foto2Watermarked = false;
 
-  // GPS state
+  // GPS state — diinisialisasi dari data kendali asli agar tidak tertimpa saat edit tanpa foto baru
   double? _latitude;
   double? _longitude;
   double? _gpsAccuracy;
   bool _hasLocation = false;
+  bool _hasFreshDeviceGps = false;
   bool _isGettingLocation = false;
+  bool _geoModified = false;
+  bool _isProcessingPhoto = false;
+  bool _hasTriedSubmit = false;
+  String? _foto1Error;
+  String? _gpsStatusMessage;
 
   DateTime _currentTimestamp = DateTime.now();
 
   final ImagePicker _picker = ImagePicker();
 
+  bool get _isOfflineDraft => widget.kendaliItem.kendaliId <= 0;
+
   @override
   void initState() {
     super.initState();
-    // Pre-fill data dari kendaliItem
-    _progresFisik = widget.kendaliItem.majufreal > 0
-        ? widget.kendaliItem.majufreal
-        : widget.package.progresFisikSaatIni;
+    _package = widget.package;
+    // Pre-fill data asli milik entri kendali ini (jangan fallback ke paketprogres)
+    _progresFisik = widget.kendaliItem.majufreal.clamp(0.0, 100.0);
     _progresTextController.text = _progresFisik.toStringAsFixed(1);
 
-    double initialKeuangan = widget.kendaliItem.majukeuangan > 0
-        ? widget.kendaliItem.majukeuangan
-        : (widget.package.realisasiKeuangan > 0
-            ? widget.package.realisasiKeuangan
-            : widget.package.nilaiKontrak * (_progresFisik / 100));
-    _keuanganTextController.text = initialKeuangan.toStringAsFixed(0);
+    // Pre-fill nominal tagihan milik entri kendali ini dengan format ribuan
+    double initialKeuangan = widget.kendaliItem.majukeuangan;
+    _keuanganTextController.text =
+        CurrencyFormatter.formatGrouping(initialKeuangan);
 
     _catatanController.text = widget.kendaliItem.keterangan;
     _info1Controller.text = widget.kendaliItem.info1;
     _info2Controller.text = widget.kendaliItem.info2;
 
-    _initDeviceLocation();
+    // Pertahankan koordinat dan waktu asli lapangan
+    final bool hasOriginalCoords = GeoPayloadHelper.hasValidCoordinates(
+      widget.kendaliItem.lat,
+      widget.kendaliItem.lon,
+    );
+    _latitude = hasOriginalCoords ? widget.kendaliItem.lat : null;
+    _longitude = hasOriginalCoords ? widget.kendaliItem.lon : null;
+    _gpsAccuracy = hasOriginalCoords ? widget.kendaliItem.gpsAccuracy : null;
+    _hasLocation = hasOriginalCoords;
+
+    final String? normalizedOriginalTime =
+        DateFormatter.normalizeCapturedAt(widget.kendaliItem.capturedAt);
+    if (normalizedOriginalTime != null) {
+      final parsed = DateTime.tryParse(normalizedOriginalTime);
+      if (parsed != null) {
+        _currentTimestamp = parsed;
+      }
+    }
+    _syncLatestPackageDetail();
+  }
+
+  Future<void> _syncLatestPackageDetail() async {
+    try {
+      final paketProvider = Provider.of<PaketProvider>(context, listen: false);
+      final detail = await paketProvider.getPaketDetail(_package.id);
+      if (!mounted || detail == null) return;
+      setState(() => _package = detail);
+    } catch (_) {}
   }
 
   @override
@@ -88,121 +127,142 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
     super.dispose();
   }
 
-  // ── Location ────────────────────────────────────────────────────────────────
+  // ── Location (Fused + Fallback forceLocationManager) ──────────────────────
 
-  Future<void> _initDeviceLocation() async {
-    setState(() => _isGettingLocation = true);
-    await _fetchLocation();
-    if (mounted) setState(() => _isGettingLocation = false);
+  Future<bool> _fetchLocation() async {
+    final result = await GpsLocationHelper.acquireCurrentPosition();
+    if (!mounted) return result.hasPosition;
+
+    if (result.hasPosition) {
+      final pos = result.position!;
+      setState(() {
+        _latitude = pos.latitude;
+        _longitude = pos.longitude;
+        _gpsAccuracy = pos.accuracy;
+        _hasLocation = true;
+        _hasFreshDeviceGps = true;
+        _geoModified = true;
+        _gpsStatusMessage = null;
+      });
+      return true;
+    }
+
+    if (result.statusMessage != null) {
+      setState(() => _gpsStatusMessage = result.statusMessage);
+    }
+    return false;
   }
 
-  Future<void> _fetchLocation() async {
-    try {
-      bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) return;
-
-      LocationPermission permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-      }
-      if (permission == LocationPermission.deniedForever) return;
-      if (permission == LocationPermission.denied) return;
-
-      final Position position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 8),
+  Future<GpsModalAcquireResult> _acquireFreshGpsForModal() async {
+    if (mounted) {
+      setState(() {
+        _isGettingLocation = true;
+        _gpsStatusMessage = null;
+      });
+    }
+    final ok = await _fetchLocation();
+    if (mounted) {
+      setState(() => _isGettingLocation = false);
+    }
+    if (ok && _latitude != null && _longitude != null) {
+      return GpsModalAcquireResult(
+        success: true,
+        coordinates:
+            '${_latitude!.toStringAsFixed(6)}, ${_longitude!.toStringAsFixed(6)} (±${_gpsAccuracy?.toStringAsFixed(1) ?? '?'} m)',
       );
+    }
+    return GpsModalAcquireResult(
+      success: false,
+      message: _gpsStatusMessage,
+    );
+  }
 
-      if (mounted) {
-        setState(() {
-          _latitude = position.latitude;
-          _longitude = position.longitude;
-          _gpsAccuracy = position.accuracy;
-          _hasLocation = true;
-        });
-      }
-    } catch (_) {}
+  Future<void> _onRefreshGpsPressed() async {
+    await showGpsAcquireModal(
+      context: context,
+      acquireLocation: _acquireFreshGpsForModal,
+    );
   }
 
   // ── Image Picking + Geotagging ───────────────────────────────────────────────
 
-  Future<void> _pickImage(int photoIndex, ImageSource source) async {
+  Future<void> _pickImage(int photoIndex) async {
+    if (_isProcessingPhoto) return;
     try {
-      // ── Periksa & Minta Izin Runtime Kamera / Galeri ──────────────────────
-      if (source == ImageSource.camera) {
-        final bool hasPermission =
-            await PermissionService.requestCameraPermission(context);
-        if (!hasPermission) return;
-      } else {
-        final bool hasPermission =
-            await PermissionService.requestGalleryPermission(context);
-        if (!hasPermission) return;
+      // ── Periksa & Minta Izin Runtime Kamera ───────────────────────────────
+      final bool hasPermission =
+          await PermissionService.requestCameraPermission(context);
+      if (!hasPermission || !mounted) return;
+
+      // Pastikan koordinat perangkat aktif tersedia sebelum membuka kamera
+      if (!_hasFreshDeviceGps) {
+        final bool gpsReady = await showGpsAcquireModal(
+          context: context,
+          openCameraOnSuccess: true,
+          acquireLocation: _acquireFreshGpsForModal,
+        );
+        if (!gpsReady || !_hasLocation || !mounted) return;
       }
 
       final XFile? pickedFile = await _picker.pickImage(
-        source: source,
+        source: ImageSource.camera,
         maxWidth: 1280,
         maxHeight: 1280,
         imageQuality: 75,
       );
-      if (pickedFile == null) return;
-
-      // ── Validasi Ukuran File dari Penyimpanan Internal (Galeri) ────────────
-      final File rawFile = File(pickedFile.path);
-      if (source == ImageSource.gallery) {
-        final int fileSizeInBytes = await rawFile.length();
-        if (fileSizeInBytes > 1024 * 1024) { // Lebih dari 1 MB
-          if (mounted) {
-            _showAlertFileTooLarge();
-          }
-          return;
-        }
-      }
+      if (pickedFile == null || !mounted) return;
 
       final DateTime captureTime = DateTime.now();
-      setState(() => _currentTimestamp = captureTime);
+      setState(() {
+        _currentTimestamp = captureTime;
+        _geoModified = true;
+        _isProcessingPhoto = true;
+      });
 
-      if (!_hasLocation) {
-        await _fetchLocation();
-      }
-
-      String finalPath;
+      String finalPath = pickedFile.path;
       bool burnSuccess = false;
+      Object? capturedBurnError;
 
       try {
-        final GeotagResult result = await GeotaggingService.burnWatermark(
-          imagePath: pickedFile.path,
-          packageName: widget.package.packageName,
-          kegiatanName: widget.package.kegiatan,
-          timestamp: captureTime,
-          latitude: _hasLocation ? _latitude : null,
-          longitude: _hasLocation ? _longitude : null,
-          accuracy: _gpsAccuracy,
+        await runWithWatermarkLoadingModal<void>(
+          context,
+          () async {
+            try {
+              final GeotagResult result = await GeotaggingService.burnWatermark(
+                imagePath: pickedFile.path,
+                packageName: _package.packageName,
+                kegiatanName: _package.kegiatan,
+                timestamp: captureTime,
+                latitude: _hasLocation ? _latitude : null,
+                longitude: _hasLocation ? _longitude : null,
+                accuracy: _gpsAccuracy,
+              );
+              finalPath = result.path;
+              burnSuccess = true;
+              debugPrint('✅ Watermark edit ter-burn ke: $finalPath');
+            } catch (burnError) {
+              capturedBurnError = burnError;
+              debugPrint('⚠️ Burn watermark edit gagal: $burnError');
+              finalPath =
+                  await GeotaggingService.ensureSafeUploadSize(pickedFile.path);
+            }
+          },
         );
-        finalPath = result.path;
-        burnSuccess = true;
-        debugPrint('✅ Watermark edit ter-burn ke: $finalPath');
-      } catch (burnError) {
-        debugPrint('⚠️ Burn watermark edit gagal: $burnError');
-        finalPath = pickedFile.path;
-        if (mounted) {
+        if (capturedBurnError != null && mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('Peringatan: Watermark gagal diterapkan. ($burnError)'),
+              content: Text(
+                'Peringatan: Watermark gagal diterapkan. ($capturedBurnError)',
+              ),
               backgroundColor: Colors.orange.shade700,
               duration: const Duration(seconds: 4),
             ),
           );
         }
-      }
-
-      // Verifikasi akhir ukuran file hasil olahan
-      final int finalSizeBytes = await File(finalPath).length();
-      if (source == ImageSource.gallery && finalSizeBytes > 1024 * 1024) {
+      } finally {
         if (mounted) {
-          _showAlertFileTooLarge();
+          setState(() => _isProcessingPhoto = false);
         }
-        return;
       }
 
       if (mounted) {
@@ -210,75 +270,111 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
           if (photoIndex == 1) {
             _foto1Path = finalPath;
             _foto1Watermarked = burnSuccess;
+            _foto1Error = null;
           } else {
             _foto2Path = finalPath;
             _foto2Watermarked = burnSuccess;
           }
         });
       }
+    } on PlatformException catch (e) {
+      if (mounted) {
+        final bool isDenied = e.code == 'camera_access_denied';
+        await AppFeedbackDialog.show(
+          context,
+          type: AppFeedbackType.warning,
+          title: isDenied ? 'Izin Kamera Belum Aktif' : 'Gagal Membuka Kamera',
+          message: isDenied
+              ? 'Akses kamera belum diizinkan atau dibatalkan. Berikan izin kamera saat diminta atau aktifkan melalui Pengaturan HP.'
+              : (e.message ?? 'Kamera gagal dijalankan. Silakan coba lagi.'),
+        );
+      }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Gagal mengambil foto: $e'),
-            backgroundColor: AppColors.error,
-          ),
+        await AppFeedbackDialog.show(
+          context,
+          type: AppFeedbackType.error,
+          title: 'Gagal Mengambil Foto',
+          message: 'Terjadi kendala saat mengambil foto: $e',
         );
       }
     }
   }
 
-  void _showAlertFileTooLarge() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        backgroundColor: Colors.white,
-        title: Row(
-          children: [
-            const Icon(Icons.warning_amber_rounded,
-                color: AppColors.error, size: 22),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'Ukuran file berukuran besar',
-                style: GoogleFonts.outfit(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ],
-        ),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 8.0),
-          child: Text(
-            'Ukuran file berukuran besar (lebih dari 1 MB). File foto dari galeri tidak dapat diunggah.',
-            style: GoogleFonts.inter(fontSize: 13),
-          ),
-        ),
-        actions: [
-          TextButton(
-            child: const Text('OK'),
-            onPressed: () => Navigator.of(ctx).pop(),
-          ),
-        ],
-      ),
-    );
-  }
-
   // ── Submit Edit ─────────────────────────────────────────────────────────────
 
   void _submitEditToApi() async {
-    if (_formKey.currentState!.validate()) {
-      FocusScope.of(context).unfocus();
-      final paketProvider = Provider.of<PaketProvider>(context, listen: false);
+    final bool isFormValid = _formKey.currentState!.validate();
+    final bool isFoto1Valid =
+        (_foto1Path != null && _foto1Path!.isNotEmpty) ||
+        widget.kendaliItem.foto1Url.isNotEmpty;
 
-      final double majukeuangan = double.tryParse(
-            _keuanganTextController.text
-                .replaceAll('.', '')
-                .replaceAll(',', '.'),
-          ) ??
-          0.0;
+    setState(() {
+      _hasTriedSubmit = true;
+      _foto1Error = isFoto1Valid ? null : 'Foto 1 dokumentasi wajib tersedia';
+    });
+
+    if (!isFormValid || !isFoto1Valid) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Periksa kolom bertanda merah yang belum diisi atau melebihi batas.',
+          ),
+          backgroundColor: AppColors.error,
+        ),
+      );
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    final paketProvider = Provider.of<PaketProvider>(context, listen: false);
+    final syncProvider = Provider.of<SyncProvider>(context, listen: false);
+
+    final double majukeuangan =
+        CurrencyFormatter.parseFormatted(_keuanganTextController.text) ?? 0.0;
+
+      final bool hasNewPhoto =
+          (_foto1Path != null && _foto1Path!.isNotEmpty) ||
+          (_foto2Path != null && _foto2Path!.isNotEmpty);
+      final bool shouldUpdateGeo = hasNewPhoto || _geoModified;
+      final bool hasValidGps = _hasLocation &&
+          GeoPayloadHelper.hasValidCoordinates(_latitude, _longitude);
 
       try {
+        if (_isOfflineDraft) {
+          final ok = await syncProvider.updateKendaliOffline(
+            clientUuid: widget.kendaliItem.clientUuid,
+            proyekid: widget.package.id,
+            majufreal: _progresFisik,
+            majukeuangan: majukeuangan,
+            keterangan: _catatanController.text.trim(),
+            info1: _info1Controller.text.trim(),
+            info2: _info2Controller.text.trim(),
+            newFoto1Path: _foto1Path,
+            newFoto2Path: _foto2Path,
+            lat: shouldUpdateGeo && hasValidGps ? _latitude : null,
+            lon: shouldUpdateGeo && hasValidGps ? _longitude : null,
+            gpsAccuracy: shouldUpdateGeo && hasValidGps ? _gpsAccuracy : null,
+            capturedAt: shouldUpdateGeo ? _currentTimestamp : null,
+          );
+          if (mounted) {
+            if (ok) {
+              AppFeedbackDialog.show(
+                context,
+                type: AppFeedbackType.success,
+                title: 'Draf Diperbarui',
+                message:
+                    'Perubahan draf kendali luring berhasil disimpan dan siap disinkronkan.',
+                barrierDismissible: false,
+                onOk: () => Navigator.of(context).pop(true),
+              );
+            } else {
+              _showErrorDialog('Gagal menyimpan perubahan draf luring.');
+            }
+          }
+          return;
+        }
+
         final success = await paketProvider.putEditKendali(
           kendaliId: widget.kendaliItem.kendaliId,
           majufreal: _progresFisik,
@@ -292,41 +388,66 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
           info2: _info2Controller.text.trim().isNotEmpty
               ? _info2Controller.text.trim()
               : null,
+          lat: shouldUpdateGeo && hasValidGps ? _latitude : null,
+          lon: shouldUpdateGeo && hasValidGps ? _longitude : null,
+          gpsAccuracy: shouldUpdateGeo && hasValidGps ? _gpsAccuracy : null,
+          capturedAt: shouldUpdateGeo
+              ? DateFormatter.toWitIso8601(_currentTimestamp)
+              : null,
         );
 
         if (mounted) {
           if (success) {
-            showDialog(
-              context: context,
-              builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        backgroundColor: Colors.white,
-                title: Row(
-                  children: [
-                    const Icon(Icons.check_circle_rounded,
-                        color: AppColors.success, size: 22),
-                    const SizedBox(width: 8),
-                    Text('Berhasil Diperbarui', style: GoogleFonts.outfit()),
-                  ],
-                ),
-                content: Padding(
-                  padding: const EdgeInsets.only(top: 8.0),
-                  child: Text(
-                    'Perubahan lembar kendali #${widget.kendaliItem.kendaliId} berhasil disimpan.',
-                    style: GoogleFonts.inter(fontSize: 13),
-                  ),
-                ),
-                actions: [
-                  TextButton(
-                    child: const Text('OK'),
-                    onPressed: () {
-                      Navigator.of(ctx).pop();
-                      Navigator.of(context).pop(true);
-                    },
-                  ),
-                ],
-              ),
+            await syncProvider
+                .markServerEditSyncedIfQueued(widget.kendaliItem.kendaliId);
+            if (!mounted) return;
+            AppFeedbackDialog.show(
+              context,
+              type: AppFeedbackType.success,
+              title: 'Berhasil Diperbarui',
+              message:
+                  'Perubahan lembar kendali #${widget.kendaliItem.kendaliId} berhasil disimpan.',
+              barrierDismissible: false,
+              onOk: () => Navigator.of(context).pop(true),
             );
+          } else if (paketProvider.lastErrorIsNetwork) {
+            final savedUuid = await syncProvider.saveEditKendaliOffline(
+              kendaliId: widget.kendaliItem.kendaliId,
+              proyekid: widget.package.id,
+              namaPaket: widget.package.namaPaket,
+              preferredClientUuid: widget.kendaliItem.clientUuid,
+              majufreal: _progresFisik,
+              majukeuangan: majukeuangan,
+              keterangan: _catatanController.text.trim(),
+              info1: _info1Controller.text.trim(),
+              info2: _info2Controller.text.trim(),
+              newFoto1Path: _foto1Path,
+              newFoto2Path: _foto2Path,
+              fallbackFoto1Url: widget.kendaliItem.foto1Url,
+              fallbackFoto2Url: widget.kendaliItem.foto2Url,
+              lat: shouldUpdateGeo && hasValidGps ? _latitude : null,
+              lon: shouldUpdateGeo && hasValidGps ? _longitude : null,
+              gpsAccuracy: shouldUpdateGeo && hasValidGps ? _gpsAccuracy : null,
+              capturedAt: shouldUpdateGeo ? _currentTimestamp : null,
+              statusBisnis: widget.kendaliItem.status,
+              rejectReason: widget.kendaliItem.rejectReason,
+              canDelete: widget.kendaliItem.canDelete,
+            );
+            if (!mounted) return;
+            if (savedUuid != null) {
+              AppFeedbackDialog.show(
+                context,
+                type: AppFeedbackType.warning,
+                title: 'Tersimpan Offline',
+                message:
+                    'Perangkat sedang offline atau gagal terhubung ke server. Perubahan lembar kendali #${widget.kendaliItem.kendaliId} disimpan ke antrean perangkat dan akan disinkronkan saat online.',
+                barrierDismissible: false,
+                onOk: () => Navigator.of(context).pop(true),
+              );
+            } else {
+              _showErrorDialog(
+                  'Gagal menyimpan perubahan ke antrean offline perangkat.');
+            }
           } else {
             _showErrorDialog(paketProvider.errorMessage ??
                 'Gagal menyimpan perubahan lembar kendali.');
@@ -335,34 +456,15 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
       } catch (e) {
         if (mounted) _showErrorDialog('Terjadi kesalahan: $e');
       }
-    }
   }
 
   void _showErrorDialog(String message) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        backgroundColor: Colors.white,
-        title: Row(
-          children: [
-            const Icon(Icons.warning_amber_rounded,
-                color: AppColors.error, size: 22),
-            const SizedBox(width: 8),
-            Text('Gagal Memperbarui', style: GoogleFonts.outfit()),
-          ],
-        ),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 8.0),
-          child: Text(message, style: GoogleFonts.inter(fontSize: 13)),
-        ),
-        actions: [
-          TextButton(
-            child: const Text('Tutup'),
-            onPressed: () => Navigator.of(ctx).pop(),
-          ),
-        ],
-      ),
+    AppFeedbackDialog.show(
+      context,
+      type: AppFeedbackType.error,
+      title: 'Gagal Memperbarui',
+      message: message,
+      buttonLabel: 'Tutup',
     );
   }
 
@@ -370,64 +472,56 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final authProvider = Provider.of<AuthProvider>(context);
     final paketProvider = Provider.of<PaketProvider>(context);
+    final syncProvider = Provider.of<SyncProvider>(context);
+    final bool canWrite = authProvider.canWrite;
+    final double pendingOfflineKeuangan =
+        syncProvider.pendingOfflineKeuanganForPaket(
+      _package.id,
+      excludeClientUuid: _isOfflineDraft ? widget.kendaliItem.clientUuid : null,
+    );
+    final double sisaPlafonEfektif = _package.effectiveSisaPlafonKendali(
+      pendingOfflineKeuangan: pendingOfflineKeuangan,
+      isPendingServerEntry: !_isOfflineDraft && widget.kendaliItem.isPending,
+      currentEntryKeuangan: widget.kendaliItem.majukeuangan,
+    );
 
     return Scaffold(
-      backgroundColor: AppColors.background,
+      backgroundColor: AppColors.backgroundOf(context),
       appBar: AppBar(
-        backgroundColor: Colors.white,
+        backgroundColor: AppColors.cardOf(context),
         elevation: 0,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_rounded, color: AppColors.textPrimary),
+          icon: Icon(Icons.arrow_back_rounded, color: AppColors.textPrimaryOf(context)),
           onPressed: () => Navigator.of(context).pop(),
         ),
         title: Text(
-          'Edit Lembar Kendali #${widget.kendaliItem.kendaliId}',
+          _isOfflineDraft
+              ? 'Edit Draf Kendali (Luring)'
+              : 'Edit Lembar Kendali #${widget.kendaliItem.kendaliId}',
           style: GoogleFonts.outfit(
             fontSize: 18,
             fontWeight: FontWeight.bold,
-            color: AppColors.textPrimary,
+            color: AppColors.textPrimaryOf(context),
           ),
         ),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: _isGettingLocation
-                ? const Padding(
-                    padding: EdgeInsets.all(14),
-                    child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.primary)),
-                  )
-                : IconButton(
-                    icon: Icon(
-                      _hasLocation
-                          ? Icons.location_on_rounded
-                          : Icons.location_off_rounded,
-                      size: 18,
-                      color:
-                          _hasLocation ? AppColors.primary : AppColors.textSecondary,
-                    ),
-                    tooltip: _hasLocation ? 'Lokasi aktif' : 'Refresh lokasi',
-                    onPressed: () async {
-                      setState(() => _isGettingLocation = true);
-                      await _fetchLocation();
-                      if (mounted) setState(() => _isGettingLocation = false);
-                    },
-                  ),
-          ),
-        ],
       ),
       body: SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(16.0),
           child: Form(
             key: _formKey,
+            autovalidateMode: _hasTriedSubmit
+                ? AutovalidateMode.onUserInteraction
+                : AutovalidateMode.disabled,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 // Header Info Card
                 IosCard(
-                  color: AppColors.primaryLight,
-                  border: Border.all(color: AppColors.primary.withAlpha(51)),
+                  color: AppColors.primaryLightOf(context),
+                  border: Border.all(color: AppColors.primaryOf(context).withAlpha(51)),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -439,7 +533,7 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                             style: GoogleFonts.robotoMono(
                               fontSize: 12,
                               fontWeight: FontWeight.bold,
-                              color: AppColors.primary,
+                              color: AppColors.primaryOf(context),
                             ),
                           ),
                           Container(
@@ -450,7 +544,9 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                               borderRadius: BorderRadius.circular(6),
                             ),
                             child: Text(
-                              'Edit Kendali #${widget.kendaliItem.kendaliId}',
+                              _isOfflineDraft
+                                  ? 'Edit Draf Offline'
+                                  : 'Edit Kendali #${widget.kendaliItem.kendaliId}',
                               style: GoogleFonts.robotoMono(
                                 fontSize: 10,
                                 fontWeight: FontWeight.bold,
@@ -466,7 +562,7 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                         style: GoogleFonts.outfit(
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
-                          color: AppColors.textPrimary,
+                          color: AppColors.textPrimaryOf(context),
                         ),
                       ),
                       if (widget.package.kegiatan.isNotEmpty) ...[
@@ -475,18 +571,42 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                           widget.package.kegiatan,
                           style: GoogleFonts.inter(
                             fontSize: 12,
-                            color: AppColors.textSecondary,
+                            color: AppColors.textSecondaryOf(context),
                           ),
                         ),
                       ],
                     ],
                   ),
                 ),
+                if (widget.kendaliItem.isRejected) ...[
+                  const SizedBox(height: 12),
+                  RejectedReasonBanner(
+                    title: 'Catatan Penolakan Sebelumnya',
+                    reason: widget.kendaliItem.rejectReason,
+                    actionHint:
+                        'Setelah perubahan disimpan, status laporan otomatis kembali ke Pending untuk diverifikasi ulang.',
+                  ),
+                ],
                 const SizedBox(height: 16),
 
                 // GPS Status Bar
-                _buildGpsStatusBar(),
+                GpsStatusPanel(
+                  isGettingLocation: _isGettingLocation,
+                  hasLocation: _hasLocation,
+                  latitude: _latitude,
+                  longitude: _longitude,
+                  accuracy: _gpsAccuracy,
+                  packageLat: _package.lat,
+                  packageLon: _package.long,
+                  statusMessage: _gpsStatusMessage,
+                  onRefreshPressed: _onRefreshGpsPressed,
+                ),
                 const SizedBox(height: 8),
+                if (!canWrite) ...[
+                  ReadOnlyRoleBanner(roleName: authProvider.roleName),
+                  const SizedBox(height: 12),
+                ],
+                if (_isProcessingPhoto) const PhotoProcessingBanner(),
 
                 // Realisasi Fisik Section
                 IosCard(
@@ -497,7 +617,7 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text(
-                            'Realisasi Fisik (%)',
+                            'Kemajuan Kendali (%)',
                             style: GoogleFonts.outfit(
                               fontSize: 16,
                               fontWeight: FontWeight.bold,
@@ -507,7 +627,7 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 12, vertical: 4),
                             decoration: BoxDecoration(
-                              color: AppColors.primaryLight,
+                              color: AppColors.primaryLightOf(context),
                               borderRadius: BorderRadius.circular(12),
                             ),
                             child: Text(
@@ -515,63 +635,67 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                               style: GoogleFonts.outfit(
                                 fontSize: 16,
                                 fontWeight: FontWeight.bold,
-                                color: AppColors.primary,
+                                color: AppColors.primaryOf(context),
                               ),
                             ),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 12),
+                      const SizedBox(height: 10),
+                      KemajuanComparisonBanner(
+                        realisasiProgres: _package.realisasiProgres,
+                        kemajuanTerakhir: _package.kemajuanTerakhir,
+                        currentKemajuan: _progresFisik,
+                      ),
+                      const SizedBox(height: 8),
                       SliderTheme(
                         data: SliderThemeData(
-                          activeTrackColor: AppColors.primary,
-                          inactiveTrackColor: const Color(0xFFE5E5EA),
+                          activeTrackColor: AppColors.primaryOf(context),
+                          inactiveTrackColor: AppColors.borderOf(context),
                           thumbColor: Colors.white,
-                          overlayColor: AppColors.primary.withAlpha(51),
+                          overlayColor: AppColors.primaryOf(context).withAlpha(51),
                           thumbShape: const RoundSliderThumbShape(
                             enabledThumbRadius: 12,
                             elevation: 4,
                           ),
                         ),
                         child: Slider(
-                          value: _progresFisik,
+                          value: _progresFisik.clamp(0.0, 100.0),
                           min: 0.0,
                           max: 100.0,
                           divisions: 200,
                           onChanged: (val) {
+                            final maxAllowed =
+                                _package.realisasiProgres.clamp(0.0, 100.0);
+                            final capped = val > maxAllowed ? maxAllowed : val;
                             setState(() {
-                              _progresFisik = val;
+                              _progresFisik = capped;
                               _progresTextController.text =
-                                  val.toStringAsFixed(1);
+                                  capped.toStringAsFixed(1);
                             });
                           },
                         ),
                       ),
                       const SizedBox(height: 8),
                       IosTextField(
-                        label: 'Input Persentase Fisik (0 - 100)',
+                        label: 'Input Persentase Kemajuan (0 - 100)',
                         hint: 'Contoh: 48.5',
                         controller: _progresTextController,
                         keyboardType:
                             const TextInputType.numberWithOptions(decimal: true),
                         onChanged: (val) {
-                          final parsed = double.tryParse(val);
+                          final parsed = double.tryParse(
+                              val.trim().replaceAll(',', '.'));
                           if (parsed != null &&
                               parsed >= 0 &&
                               parsed <= 100) {
                             setState(() => _progresFisik = parsed);
                           }
                         },
-                        validator: (val) {
-                          if (val == null || val.isEmpty) {
-                            return 'Realisasi fisik wajib diisi';
-                          }
-                          final numVal = double.tryParse(val);
-                          if (numVal == null || numVal < 0 || numVal > 100) {
-                            return 'Harus angka persentase antara 0 - 100';
-                          }
-                          return null;
-                        },
+                        validator: (val) => KendaliFormValidators.validateKemajuan(
+                          val,
+                          maxProgres: _package.realisasiProgres,
+                        ),
                       ),
                     ],
                   ),
@@ -584,7 +708,7 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Nilai Tagihan Keuangan',
+                        'Nominal Tagihan Termin (Rp)',
                         style: GoogleFonts.outfit(
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
@@ -592,42 +716,35 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Nilai kumulatif tagihan keuangan (Rupiah)',
+                        'Nominal tagihan termin berjalan ini (parsial, bukan total kumulatif)',
                         style: GoogleFonts.inter(
                           fontSize: 12,
-                          color: AppColors.textSecondary,
+                          color: AppColors.textSecondaryOf(context),
                         ),
+                      ),
+                      const SizedBox(height: 10),
+                      KendaliPlafonInfoBox(
+                        package: _package,
+                        sisaPlafon: sisaPlafonEfektif,
+                        pendingOfflineKeuangan: pendingOfflineKeuangan,
                       ),
                       const SizedBox(height: 12),
                       IosTextField(
                         label: 'Nominal Tagihan Keuangan (Rp)',
-                        hint: 'Contoh: 90000000',
+                        hint: 'Contoh: 90.000.000 (isi 0 jika tanpa tagihan)',
                         controller: _keuanganTextController,
                         keyboardType: TextInputType.number,
                         prefixIcon: Icons.payments_rounded,
-                        validator: (val) {
-                          if (val == null || val.isEmpty) {
-                            return 'Nilai tagihan keuangan wajib diisi';
-                          }
-                          final cleanVal = double.tryParse(
-                              val.replaceAll('.', '').replaceAll(',', '.'));
-                          if (cleanVal == null || cleanVal < 0) {
-                            return 'Masukkan nominal yang valid';
-                          }
-                          return null;
-                        },
-                      ),
-                      if (_keuanganTextController.text.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        Text(
-                          'Format: ${CurrencyFormatter.format(double.tryParse(_keuanganTextController.text) ?? 0.0)}',
-                          style: GoogleFonts.robotoMono(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: AppColors.primary,
-                          ),
+                        prefixText: 'Rp ',
+                        inputFormatters: const [
+                          ThousandsSeparatorInputFormatter(),
+                        ],
+                        validator: (val) => KendaliFormValidators.validateKeuangan(
+                          val,
+                          nilaiKontrak: _package.nilaiKontrak,
+                          sisaPlafon: sisaPlafonEfektif,
                         ),
-                      ],
+                      ),
                     ],
                   ),
                 ),
@@ -651,6 +768,11 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                         hint: 'Catatan kondisi lapangan, kendala teknis/cuaca...',
                         controller: _catatanController,
                         maxLines: 3,
+                        validator: (val) =>
+                            KendaliFormValidators.validateRequiredText(
+                          val,
+                          'Catatan kondisi lapangan / kendala wajib diisi',
+                        ),
                       ),
                     ],
                   ),
@@ -670,7 +792,7 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                             style: GoogleFonts.outfit(
                               fontSize: 16,
                               fontWeight: FontWeight.bold,
-                              color: AppColors.textPrimary,
+                              color: AppColors.textPrimaryOf(context),
                             ),
                           ),
                           Container(
@@ -693,28 +815,34 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                       ),
                       const SizedBox(height: 12),
 
-                      // Custom preview: jika file baru dipilih gunakan WatermarkPreview, jika belum tampilkan image dari URL existing dengan tombol ganti
-                      if (_foto1Path != null)
-                        WatermarkPreview(
-                          imagePath: _foto1Path,
-                          latitude: _latitude,
-                          longitude: _longitude,
-                          accuracy: _gpsAccuracy,
-                          hasLocation: _hasLocation,
-                          timestamp: _currentTimestamp,
-                          packageName: widget.package.packageName,
-                          kegiatanName: widget.package.kegiatan,
-                          onPickCamera: () => _pickImage(1, ImageSource.camera),
-                          onPickGallery: () => _pickImage(1, ImageSource.gallery),
-                          onRemove: () => setState(() => _foto1Path = null),
-                        )
-                      else
-                        _buildExistingPhotoPreview(
-                          url: widget.kendaliItem.foto1Url,
-                          label: 'Foto 1 Saat Ini',
-                          onPickCamera: () => _pickImage(1, ImageSource.camera),
-                          onPickGallery: () => _pickImage(1, ImageSource.gallery),
-                        ),
+                      // Seragam dengan InputProgresScreen: preview fullscreen zoom + bar aksi bawah
+                      WatermarkPreview(
+                        imagePath: _foto1Path,
+                        existingImageUrl: widget.kendaliItem.foto1Url,
+                        latitude: _latitude,
+                        longitude: _longitude,
+                        accuracy: _gpsAccuracy,
+                        hasLocation: _hasLocation,
+                        timestamp: _currentTimestamp,
+                        packageName: widget.package.packageName,
+                        kegiatanName: widget.package.kegiatan,
+                        previewTitle: 'Foto 1 Dokumentasi',
+                        removeLabel: widget.kendaliItem.foto1Url.isNotEmpty
+                            ? 'Batal Foto Baru'
+                            : 'Hapus',
+                        errorText: _foto1Error,
+                        onPickCamera: () => _pickImage(1),
+                        onRemove: _foto1Path != null
+                            ? () => setState(() {
+                                  _foto1Path = null;
+                                  if (_hasTriedSubmit &&
+                                      widget.kendaliItem.foto1Url.isEmpty) {
+                                    _foto1Error =
+                                        'Foto 1 dokumentasi wajib diambil';
+                                  }
+                                })
+                            : null,
+                      ),
 
                       const SizedBox(height: 6),
                       if (_foto1Path != null)
@@ -722,11 +850,16 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                       const SizedBox(height: 10),
 
                       IosTextField(
-                        label: 'Keterangan Foto 1 (info1)',
+                        label: 'Keterangan Foto 1',
                         hint: 'Contoh: Kondisi jembatan tampak depan...',
                         controller: _info1Controller,
                         prefixIcon: Icons.info_outline_rounded,
                         maxLines: 2,
+                        validator: (val) =>
+                            KendaliFormValidators.validateRequiredText(
+                          val,
+                          'Keterangan Foto 1 wajib diisi',
+                        ),
                       ),
                     ],
                   ),
@@ -742,7 +875,7 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text(
-                            'Foto 2 Dokumentasi',
+                            'Foto 2',
                             style: GoogleFonts.outfit(
                               fontSize: 16,
                               fontWeight: FontWeight.bold,
@@ -768,27 +901,25 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                       ),
                       const SizedBox(height: 12),
 
-                      if (_foto2Path != null)
-                        WatermarkPreview(
-                          imagePath: _foto2Path,
-                          latitude: _latitude,
-                          longitude: _longitude,
-                          accuracy: _gpsAccuracy,
-                          hasLocation: _hasLocation,
-                          timestamp: _currentTimestamp,
-                          packageName: widget.package.packageName,
-                          kegiatanName: widget.package.kegiatan,
-                          onPickCamera: () => _pickImage(2, ImageSource.camera),
-                          onPickGallery: () => _pickImage(2, ImageSource.gallery),
-                          onRemove: () => setState(() => _foto2Path = null),
-                        )
-                      else
-                        _buildExistingPhotoPreview(
-                          url: widget.kendaliItem.foto2Url,
-                          label: 'Foto 2 Saat Ini',
-                          onPickCamera: () => _pickImage(2, ImageSource.camera),
-                          onPickGallery: () => _pickImage(2, ImageSource.gallery),
-                        ),
+                      WatermarkPreview(
+                        imagePath: _foto2Path,
+                        existingImageUrl: widget.kendaliItem.foto2Url,
+                        latitude: _latitude,
+                        longitude: _longitude,
+                        accuracy: _gpsAccuracy,
+                        hasLocation: _hasLocation,
+                        timestamp: _currentTimestamp,
+                        packageName: widget.package.packageName,
+                        kegiatanName: widget.package.kegiatan,
+                        previewTitle: 'Foto 2 Dokumentasi',
+                        removeLabel: widget.kendaliItem.foto2Url.isNotEmpty
+                            ? 'Batal Foto Baru'
+                            : 'Hapus',
+                        onPickCamera: () => _pickImage(2),
+                        onRemove: _foto2Path != null
+                            ? () => setState(() => _foto2Path = null)
+                            : null,
+                      ),
 
                       const SizedBox(height: 6),
                       if (_foto2Path != null)
@@ -796,7 +927,7 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
                       const SizedBox(height: 10),
 
                       IosTextField(
-                        label: 'Keterangan Foto 2 (info2)',
+                        label: 'Keterangan Foto 2',
                         hint: 'Contoh: Detail penulangan beton...',
                         controller: _info2Controller,
                         prefixIcon: Icons.info_outline_rounded,
@@ -809,159 +940,22 @@ class _EditKendaliScreenState extends State<EditKendaliScreen> {
 
                 // Submit Button
                 IosButton(
-                  label: 'Simpan Perubahan Kendali',
+                  label: !canWrite
+                      ? 'Mode Baca Saja (${authProvider.roleName})'
+                      : (_isProcessingPhoto
+                          ? 'Memproses Foto...'
+                          : 'Simpan Perubahan Kendali'),
                   icon: Icons.verified_rounded,
                   isLoading: paketProvider.isLoading,
-                  onPressed: _submitEditToApi,
+                  onPressed: (!canWrite || _isProcessingPhoto || paketProvider.isLoading)
+                      ? null
+                      : _submitEditToApi,
                 ),
                 const SizedBox(height: 24),
               ],
             ),
           ),
         ),
-      ),
-    );
-  }
-
-  // ── Existing Photo Preview Widget ─────────────────────────────────────────
-
-  Widget _buildExistingPhotoPreview({
-    required String url,
-    required String label,
-    required VoidCallback onPickCamera,
-    required VoidCallback onPickGallery,
-  }) {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFFF8F9FA),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE9ECEF)),
-      ),
-      child: Column(
-        children: [
-          if (url.isNotEmpty)
-            ClipRRect(
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(11)),
-              child: Image.network(
-                FotoKendali.sanitizeUrl(url),
-                height: 160,
-                width: double.infinity,
-                fit: BoxFit.cover,
-                errorBuilder: (ctx, err, stack) => Container(
-                  height: 120,
-                  color: Colors.grey.shade200,
-                  child: const Center(
-                    child: Icon(Icons.image_outlined, color: Colors.grey, size: 32),
-                  ),
-                ),
-              ),
-            )
-          else
-            Container(
-              height: 100,
-              decoration: BoxDecoration(
-                color: Colors.grey.shade100,
-                borderRadius: const BorderRadius.vertical(top: Radius.circular(11)),
-              ),
-              child: Center(
-                child: Text(
-                  'Belum ada foto',
-                  style: GoogleFonts.inter(
-                    fontSize: 12,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-              ),
-            ),
-          Padding(
-            padding: const EdgeInsets.all(10.0),
-            child: Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: onPickCamera,
-                    icon: const Icon(Icons.camera_alt_outlined, size: 16),
-                    label: Text('Kamera', style: GoogleFonts.inter(fontSize: 12)),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: AppColors.primary,
-                      side: const BorderSide(color: AppColors.primary),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: onPickGallery,
-                    icon: const Icon(Icons.image_outlined, size: 16),
-                    label: Text('Galeri', style: GoogleFonts.inter(fontSize: 12)),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: AppColors.textPrimary,
-                      side: const BorderSide(color: AppColors.borderLight),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ── GPS Status Bar Widget ──────────────────────────────────────────────────
-
-  Widget _buildGpsStatusBar() {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: _hasLocation
-            ? AppColors.success.withAlpha(15)
-            : const Color(0xFFF2F2F7),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: _hasLocation
-              ? AppColors.success.withAlpha(60)
-              : AppColors.borderLight,
-        ),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            _isGettingLocation
-                ? Icons.my_location_rounded
-                : (_hasLocation
-                    ? Icons.location_on_rounded
-                    : Icons.location_off_rounded),
-            size: 14,
-            color: _isGettingLocation
-                ? AppColors.primary
-                : (_hasLocation ? AppColors.success : AppColors.textSecondary),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              _isGettingLocation
-                  ? 'Mendapatkan lokasi GPS...'
-                  : (_hasLocation
-                      ? 'GPS: ${_latitude!.toStringAsFixed(5)}, ${_longitude!.toStringAsFixed(5)} (±${_gpsAccuracy?.toStringAsFixed(0) ?? '?'}m)'
-                      : 'GPS tidak aktif — Watermark tetap menyertakan waktu'),
-              style: GoogleFonts.robotoMono(
-                fontSize: 11,
-                color: _hasLocation
-                    ? AppColors.success
-                    : AppColors.textSecondary,
-                fontWeight:
-                    _hasLocation ? FontWeight.bold : FontWeight.normal,
-              ),
-            ),
-          ),
-        ],
       ),
     );
   }

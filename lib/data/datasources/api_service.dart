@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import '../../core/utils/geo_payload_helper.dart';
 import '../models/foto_kendali.dart';
 import '../models/paket_pekerjaan.dart';
 import '../models/user_model.dart';
@@ -12,18 +13,41 @@ class ApiException implements Exception {
   final String message;
   final int? statusCode;
   final bool isNetworkError;
+  final bool isUnauthorized;
+  final bool isInvalidResponseFormat;
 
-  ApiException(this.message, {this.statusCode, this.isNetworkError = false});
+  ApiException(
+    this.message, {
+    this.statusCode,
+    this.isNetworkError = false,
+    this.isUnauthorized = false,
+    this.isInvalidResponseFormat = false,
+  });
+
+  /// Bernilai `true` hanya untuk penolakan validasi/aturan bisnis resmi (JSON) dari API,
+  /// bukan error jaringan, gateway/tunnel non-JSON (mis. ngrok 404), atau server 5xx.
+  bool get isValidationRejection =>
+      !isNetworkError &&
+      !isUnauthorized &&
+      !isInvalidResponseFormat &&
+      (statusCode == 400 ||
+          statusCode == 403 ||
+          statusCode == 404 ||
+          statusCode == 413 ||
+          statusCode == 422);
 
   @override
   String toString() => message;
 }
 
 class ApiService {
+  /// Callback global ketika server mengembalikan HTTP 401/403 (token kedaluwarsa atau akun dikunci).
+  static void Function(String message)? onUnauthorized;
+
   final SessionManager _sessionManager = SessionManager();
   http.Client _client = http.Client();
 
-  /// Reset dan tutup semua socket TCP menggantung pada http.Client instance
+  /// Reset dan tutup semua socket TCP menggantung pada http.Client instance.
   void resetClient() {
     try {
       _client.close();
@@ -43,127 +67,132 @@ class ApiService {
       headers['Content-Type'] = 'application/json';
       headers['Accept'] = 'application/json';
     }
-    headers['ngrok-skip-browser-warning'] = 'true';
+    if (kDebugMode) {
+      headers['ngrok-skip-browser-warning'] = 'true';
+    }
     if (token != null && token.isNotEmpty) {
       headers['Authorization'] = 'Bearer $token';
     }
     return headers;
   }
 
-  /// a.) POST Login [/api/v1/login]
-Future<Map<String, dynamic>> login(
-  String username,
-  String password,
-) async {
-  try {
-    final baseUrl = await _getBaseUrl();
-    final url = Uri.parse('$baseUrl/api/v1/login');
-
-    // print('========== LOGIN DEBUG ==========');
-    // print('Base URL : $baseUrl');
-    // print('URL      : $url');
-    // print('Username : $username');
-    // print('=================================');
-
-    final stopwatch = Stopwatch()..start();
-
-    final response = await _client
-        .post(
-          url,
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json',
-          },
-          body: jsonEncode({
-            'username': username,
-            'password': password,
-          }),
-        )
-        .timeout(const Duration(seconds: 15));
-
-    stopwatch.stop();
-
-    Map<String, dynamic> body = {};
-    try {
-      body = jsonDecode(response.body);
-    } catch (_) {
-      // Body bukan format JSON valid
+  void _checkUnauthorized(int statusCode, String? serverMsg) {
+    if (statusCode == 401 || statusCode == 403) {
+      final msg = (serverMsg != null && serverMsg.isNotEmpty)
+          ? serverMsg
+          : 'Sesi Anda telah berakhir atau akun dinonaktifkan oleh administrator. Silakan login kembali.';
+      onUnauthorized?.call(msg);
+      throw ApiException(msg, statusCode: statusCode, isUnauthorized: true);
     }
+  }
 
-    if (response.statusCode == 200 && body['success'] == true) {
-      final data = body['data'];
+  /// a.) POST Login [/api/v1/login]
+  Future<Map<String, dynamic>> login(
+    String username,
+    String password,
+  ) async {
+    try {
+      final baseUrl = await _getBaseUrl();
+      final url = Uri.parse('$baseUrl/api/v1/login');
 
-      final String token = data['token'];
-      final UserModel user = UserModel.fromJson(data['user']);
+      final response = await _client
+          .post(
+            url,
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+              if (kDebugMode) 'ngrok-skip-browser-warning': 'true',
+            },
+            body: jsonEncode({
+              'username': username,
+              'password': password,
+            }),
+          )
+          .timeout(const Duration(seconds: 15));
 
-      await _sessionManager.saveSession(
-        token: token,
-        user: user,
-      );
+      Map<String, dynamic> body = {};
+      try {
+        body = jsonDecode(response.body);
+      } catch (_) {}
 
-      return {
-        'token': token,
-        'user': user,
-        'message': body['message'] ?? 'Login berhasil',
-      };
-    } else {
-      String errorMsg = body['message']?.toString() ??
-          body['errors']?.toString() ??
-          '';
+      if (response.statusCode == 200 && body['success'] == true) {
+        final data = body['data'];
+        final String token = data['token'];
+        final UserModel user = UserModel.fromJson(data['user']);
 
-      if (errorMsg.isEmpty) {
-        if (response.statusCode == 401 || response.statusCode == 400) {
-          errorMsg = 'Kombinasi Username dan Password tidak sesuai';
-        } else if (response.statusCode == 500) {
-          errorMsg = 'Terjadi kendala pada server (Error 500). Silakan hubungi admin.';
-        } else {
-          errorMsg = 'Gagal login. Periksa username dan password Anda.';
+        await _sessionManager.saveSession(
+          token: token,
+          user: user,
+        );
+
+        return {
+          'token': token,
+          'user': user,
+          'message': body['message'] ?? 'Login berhasil',
+        };
+      } else {
+        String errorMsg = body['message']?.toString() ??
+            body['errors']?.toString() ??
+            '';
+
+        if (errorMsg.isEmpty) {
+          if (response.statusCode == 401 || response.statusCode == 400) {
+            errorMsg = 'Kombinasi Username dan Password tidak sesuai';
+          } else if (response.statusCode == 403) {
+            errorMsg = 'Akun Anda sedang dikunci atau dinonaktifkan. Hubungi Administrator Dinas.';
+          } else if (response.statusCode == 500) {
+            errorMsg = 'Terjadi kendala pada server (Error 500). Silakan hubungi admin.';
+          } else {
+            errorMsg = 'Gagal login. Periksa username dan password Anda.';
+          }
         }
+
+        throw ApiException(
+          errorMsg,
+          statusCode: response.statusCode,
+        );
       }
+    } on SocketException catch (e) {
+      resetClient();
+      debugPrint('LOGIN SOCKET ERROR: $e');
 
       throw ApiException(
-        errorMsg,
-        statusCode: response.statusCode,
+        'Tidak dapat terhubung ke server API. '
+        'Periksa koneksi internet, VPN, atau environment URL Anda.',
+        isNetworkError: true,
+      );
+    } on http.ClientException catch (e) {
+      resetClient();
+      debugPrint('LOGIN CLIENT ERROR: $e');
+
+      throw ApiException(
+        'Gagal berkomunikasi dengan server API.',
+        isNetworkError: true,
+      );
+    } on TimeoutException catch (e) {
+      resetClient();
+      debugPrint('LOGIN TIMEOUT ERROR: $e');
+
+      throw ApiException(
+        'Koneksi ke server waktu habis (Timeout 15s). Pastikan internet Anda aktif dan coba lagi.',
+        isNetworkError: true,
+      );
+    } on HandshakeException catch (e) {
+      resetClient();
+      debugPrint('LOGIN HANDSHAKE ERROR: $e');
+
+      throw ApiException(
+        'Gagal verifikasi sertifikat SSL server. Pastikan jam perangkat akurat dan koneksi internet valid.',
       );
     }
-  } on SocketException catch (e) {
-    resetClient();
-    debugPrint('LOGIN SOCKET ERROR: $e');
-
-    throw ApiException(
-      'Tidak dapat terhubung ke server API. '
-      'Periksa koneksi internet, VPN, atau environment URL Anda.',
-    );
-  } on http.ClientException catch (e) {
-    resetClient();
-    debugPrint('LOGIN CLIENT ERROR: $e');
-
-    throw ApiException(
-      'Gagal berkomunikasi dengan server API.',
-    );
-  } on TimeoutException catch (e) {
-    resetClient();
-    debugPrint('LOGIN TIMEOUT ERROR: $e');
-
-    throw ApiException(
-      'Koneksi ke server waktu habis (Timeout 15s). Pastikan VPN/Internet Anda sudah aktif dan coba lagi.',
-    );
-  } on HandshakeException catch (e) {
-    resetClient();
-    debugPrint('LOGIN HANDSHAKE ERROR: $e');
-
-    throw ApiException(
-      'Gagal verifikasi sertifikat SSL server. Pastikan HP terhubung ke internet/VPN.',
-    );
   }
-}
 
   /// b.) GET All Paket [/api/v1/paket]
   Future<Map<String, dynamic>> getAllPaket({
     String? search,
     String? tahun,
     int page = 1,
-    int limit = 5,
+    int limit = 10,
     int? idRekanan,
   }) async {
     try {
@@ -187,12 +216,19 @@ Future<Map<String, dynamic>> login(
       final headers = await _getHeaders();
 
       final response = await _client.get(url, headers: headers).timeout(const Duration(seconds: 15));
-      final Map<String, dynamic> body = jsonDecode(response.body);
+      Map<String, dynamic> body = {};
+      try {
+        body = jsonDecode(response.body) as Map<String, dynamic>;
+      } catch (_) {}
+
+      _checkUnauthorized(response.statusCode, body['message']?.toString());
 
       if (response.statusCode == 200 && body['success'] == true) {
+        await _sessionManager.touchOnlineActivity();
         final data = body['data'];
         final List<dynamic> paketListRaw = data['paket'] as List<dynamic>? ?? [];
-        final List<PaketPekerjaan> paketList = paketListRaw.map((e) => PaketPekerjaan.fromJson(e)).toList();
+        final List<PaketPekerjaan> paketList =
+            paketListRaw.map((e) => PaketPekerjaan.fromJson(e)).toList();
 
         return {
           'paket': paketList,
@@ -206,10 +242,10 @@ Future<Map<String, dynamic>> login(
       }
     } on SocketException {
       resetClient();
-      throw ApiException('Koneksi internet bermasalah saat mengambil data paket.');
+      throw ApiException('Koneksi internet bermasalah saat mengambil data paket.', isNetworkError: true);
     } on TimeoutException {
       resetClient();
-      throw ApiException('Waktu koneksi habis saat mengambil data paket. Coba periksa VPN/koneksi.');
+      throw ApiException('Waktu koneksi habis saat mengambil data paket.', isNetworkError: true);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Terjadi kesalahan saat memuat paket: $e');
@@ -224,9 +260,15 @@ Future<Map<String, dynamic>> login(
       final headers = await _getHeaders();
 
       final response = await _client.get(url, headers: headers).timeout(const Duration(seconds: 15));
-      final Map<String, dynamic> body = jsonDecode(response.body);
+      Map<String, dynamic> body = {};
+      try {
+        body = jsonDecode(response.body) as Map<String, dynamic>;
+      } catch (_) {}
+
+      _checkUnauthorized(response.statusCode, body['message']?.toString());
 
       if (response.statusCode == 200 && body['success'] == true) {
+        await _sessionManager.touchOnlineActivity();
         return PaketPekerjaan.fromJson(body['data']);
       } else {
         final errorMsg = body['message'] ?? 'Gagal mengambil detail paket pekerjaan.';
@@ -234,10 +276,10 @@ Future<Map<String, dynamic>> login(
       }
     } on SocketException {
       resetClient();
-      throw ApiException('Koneksi ke server terputus saat mengambil detail paket.');
+      throw ApiException('Koneksi ke server terputus saat mengambil detail paket.', isNetworkError: true);
     } on TimeoutException {
       resetClient();
-      throw ApiException('Waktu koneksi habis saat mengambil detail paket.');
+      throw ApiException('Waktu koneksi habis saat mengambil detail paket.', isNetworkError: true);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Terjadi kesalahan detail paket: $e');
@@ -251,24 +293,23 @@ Future<Map<String, dynamic>> login(
       final url = Uri.parse('$baseUrl/api/v1/paket/$id/foto');
       final headers = await _getHeaders();
 
-      // Tambahkan Cache-Control agar proxy/CDN tidak mengembalikan respons lama
       headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
       headers['Pragma'] = 'no-cache';
-
-      debugPrint('[ApiService] GET $url');
 
       final response = await _client
           .get(url, headers: headers)
           .timeout(const Duration(seconds: 15));
 
-      debugPrint('[ApiService] Response status: ${response.statusCode}');
-      debugPrint('[ApiService] Response body (500 chars): '
-          '${response.body.length > 500 ? response.body.substring(0, 500) : response.body}');
+      Map<String, dynamic> body = {};
+      try {
+        body = jsonDecode(response.body) as Map<String, dynamic>;
+      } catch (_) {}
 
-      final Map<String, dynamic> body = jsonDecode(response.body);
+      _checkUnauthorized(response.statusCode, body['message']?.toString());
 
       if (response.statusCode == 200 &&
           (body['success'] == true || body['status'] == 200)) {
+        await _sessionManager.touchOnlineActivity();
         final data = body['data'];
         List<dynamic> dataList = [];
         if (data is Map) {
@@ -282,8 +323,6 @@ Future<Map<String, dynamic>> login(
           dataList = data;
         }
 
-        debugPrint('[ApiService] dataList.length = ${dataList.length}');
-
         final List<FotoKendali> result = [];
         for (int i = 0; i < dataList.length; i++) {
           final item = dataList[i];
@@ -291,18 +330,12 @@ Future<Map<String, dynamic>> login(
             try {
               final parsed = FotoKendali.fromJson(item);
               result.add(parsed);
-              debugPrint(
-                '[ApiService] ✓ parsed[$i] kendali#${parsed.kendaliId} status="${parsed.status}"',
-              );
-            } catch (e, s) {
-              debugPrint('[ApiService] ✗ GAGAL parse item[$i] ($item): $e\n$s');
+            } catch (e) {
+              debugPrint('[ApiService] Gagal parse item[$i]: $e');
             }
-          } else {
-            debugPrint('[ApiService] ✗ item[$i] bukan Map<String,dynamic>: ${item.runtimeType}');
           }
         }
 
-        debugPrint('[ApiService] Total berhasil di-parse: ${result.length}/${dataList.length}');
         return result;
       } else {
         final errorMsg = body['message'] ?? 'Gagal mengambil foto riwayat kendali.';
@@ -310,10 +343,10 @@ Future<Map<String, dynamic>> login(
       }
     } on SocketException {
       resetClient();
-      throw ApiException('Koneksi ke server terputus saat memuat foto riwayat.');
+      throw ApiException('Koneksi ke server terputus saat memuat foto riwayat.', isNetworkError: true);
     } on TimeoutException {
       resetClient();
-      throw ApiException('Waktu koneksi habis saat memuat foto riwayat.');
+      throw ApiException('Waktu koneksi habis saat memuat foto riwayat.', isNetworkError: true);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Terjadi kesalahan saat memuat foto riwayat: $e');
@@ -331,6 +364,10 @@ Future<Map<String, dynamic>> login(
     String? info1,
     String? info2,
     String? clientUuid,
+    double? lat,
+    double? lon,
+    double? gpsAccuracy,
+    String? capturedAt,
   }) async {
     try {
       final baseUrl = await _getBaseUrl();
@@ -342,8 +379,10 @@ Future<Map<String, dynamic>> login(
       if (token != null && token.isNotEmpty) {
         request.headers['Authorization'] = 'Bearer $token';
       }
-      // Pastikan server tahu kita mengharapkan JSON response
       request.headers['Accept'] = 'application/json';
+      if (kDebugMode) {
+        request.headers['ngrok-skip-browser-warning'] = 'true';
+      }
 
       request.fields['proyekid'] = proyekId.toString();
       request.fields['majufreal'] = majufreal.toString();
@@ -354,25 +393,26 @@ Future<Map<String, dynamic>> login(
       if (clientUuid != null && clientUuid.isNotEmpty) {
         request.fields['client_uuid'] = clientUuid;
       }
-
-      // Keterangan foto 1
       if (info1 != null && info1.isNotEmpty) {
         request.fields['info1'] = info1;
       }
-
-      // Keterangan foto 2 (opsional)
       if (info2 != null && info2.isNotEmpty) {
         request.fields['info2'] = info2;
       }
+      GeoPayloadHelper.applyMultipartGeoFields(
+        request.fields,
+        lat: lat,
+        lon: lon,
+        gpsAccuracy: gpsAccuracy,
+        capturedAt: capturedAt,
+      );
 
-      // Foto 1 (Required)
       if (foto1Path.isNotEmpty && File(foto1Path).existsSync()) {
         request.files.add(await http.MultipartFile.fromPath('foto1', foto1Path));
       } else {
         throw ApiException('Foto 1 (wajib) belum dipilih atau file tidak ditemukan.');
       }
 
-      // Foto 2 (Optional)
       if (foto2Path != null && foto2Path.isNotEmpty && File(foto2Path).existsSync()) {
         request.files.add(await http.MultipartFile.fromPath('foto2', foto2Path));
       }
@@ -380,15 +420,6 @@ Future<Map<String, dynamic>> login(
       final streamedResponse = await request.send().timeout(const Duration(seconds: 30));
       final response = await http.Response.fromStream(streamedResponse);
 
-      // Debug log — bantu identifikasi masalah
-      debugPrint('=== POST /api/v1/kendali ===');
-      debugPrint('URL         : $url');
-      debugPrint('Status Code : ${response.statusCode}');
-      debugPrint('Content-Type: ${response.headers['content-type']}');
-      debugPrint('Fields sent : proyekid=$proyekId, majufreal=$majufreal, majukeuangan=$majukeuangan, client_uuid=$clientUuid');
-      debugPrint('Response    : ${response.body.length > 500 ? response.body.substring(0, 500) : response.body}');
-
-      // Cek error status code 413 (Request Entity Too Large)
       if (response.statusCode == 413) {
         throw ApiException(
           'Ukuran file terlalu besar (Request Entity Too Large - 413). Batas maksimal upload foto adalah 1 MB.',
@@ -396,36 +427,39 @@ Future<Map<String, dynamic>> login(
         );
       }
 
-      // Cek apakah response adalah HTML (bukan JSON)
       final contentType = response.headers['content-type'] ?? '';
       if (contentType.contains('text/html') || response.body.trimLeft().startsWith('<')) {
-        // Server mengembalikan HTML — kemungkinan token expired atau redirect
-        if (response.statusCode == 401 || response.statusCode == 302) {
-          throw ApiException(
-            'Sesi Anda telah berakhir. Silakan login ulang.',
-            statusCode: response.statusCode,
-          );
+        if (response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302) {
+          _checkUnauthorized(401, 'Sesi Anda telah berakhir. Silakan login ulang.');
         }
+        debugPrint('[ApiService] HTML response on POST $url (HTTP ${response.statusCode})');
         throw ApiException(
-          'Server mengembalikan respons tidak valid (HTTP ${response.statusCode}). '
-          'Periksa koneksi atau hubungi administrator.',
+          'Server mengembalikan respons tidak valid (HTTP ${response.statusCode}) pada ${url.host}${url.path}.',
           statusCode: response.statusCode,
+          isInvalidResponseFormat: true,
         );
       }
 
-      // Parse JSON response
       Map<String, dynamic> body;
       try {
         body = jsonDecode(response.body) as Map<String, dynamic>;
       } on FormatException {
+        final snippet = response.body.length > 180
+            ? response.body.substring(0, 180)
+            : response.body;
+        debugPrint('[ApiService] Non-JSON response on POST $url (HTTP ${response.statusCode}): $snippet');
         throw ApiException(
-          'Format respons server tidak valid (bukan JSON). HTTP ${response.statusCode}.',
+          'Format respons server tidak valid (bukan JSON). HTTP ${response.statusCode} pada ${url.host}${url.path}.',
           statusCode: response.statusCode,
+          isInvalidResponseFormat: true,
         );
       }
 
+      _checkUnauthorized(response.statusCode, body['message']?.toString());
+
       if ((response.statusCode == 200 || response.statusCode == 201) &&
           body['success'] == true) {
+        await _sessionManager.touchOnlineActivity();
         return {
           'message': body['message'] ?? 'Lembar kendali berhasil dikirim',
           'data': body['data'],
@@ -456,6 +490,10 @@ Future<Map<String, dynamic>> login(
     String? foto2Path,
     String? info1,
     String? info2,
+    double? lat,
+    double? lon,
+    double? gpsAccuracy,
+    String? capturedAt,
   }) async {
     try {
       final baseUrl = await _getBaseUrl();
@@ -468,10 +506,11 @@ Future<Map<String, dynamic>> login(
         request.headers['Authorization'] = 'Bearer $token';
       }
       request.headers['Accept'] = 'application/json';
+      if (kDebugMode) {
+        request.headers['ngrok-skip-browser-warning'] = 'true';
+      }
 
-      // Field _method = PUT jika backend PHP/Laravel memproses multipart via POST/_method
       request.fields['_method'] = 'PUT';
-
       request.fields['majufreal'] = majufreal.toString();
       request.fields['majukeuangan'] = majukeuangan.toString();
       if (keterangan != null && keterangan.isNotEmpty) {
@@ -483,21 +522,23 @@ Future<Map<String, dynamic>> login(
       if (info2 != null && info2.isNotEmpty) {
         request.fields['info2'] = info2;
       }
+      GeoPayloadHelper.applyMultipartGeoFields(
+        request.fields,
+        lat: lat,
+        lon: lon,
+        gpsAccuracy: gpsAccuracy,
+        capturedAt: capturedAt,
+      );
 
       if (foto1Path != null && foto1Path.isNotEmpty && File(foto1Path).existsSync()) {
         request.files.add(await http.MultipartFile.fromPath('foto1', foto1Path));
       }
-
       if (foto2Path != null && foto2Path.isNotEmpty && File(foto2Path).existsSync()) {
         request.files.add(await http.MultipartFile.fromPath('foto2', foto2Path));
       }
 
       final streamedResponse = await request.send().timeout(const Duration(seconds: 30));
       final response = await http.Response.fromStream(streamedResponse);
-
-      debugPrint('=== PUT /api/v1/kendali/$kendaliId ===');
-      debugPrint('Status Code : ${response.statusCode}');
-      debugPrint('Response    : ${response.body}');
 
       if (response.statusCode == 413) {
         throw ApiException(
@@ -508,15 +549,14 @@ Future<Map<String, dynamic>> login(
 
       final contentType = response.headers['content-type'] ?? '';
       if (contentType.contains('text/html') || response.body.trimLeft().startsWith('<')) {
-        if (response.statusCode == 401 || response.statusCode == 302) {
-          throw ApiException(
-            'Sesi Anda telah berakhir. Silakan login ulang.',
-            statusCode: response.statusCode,
-          );
+        if (response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 302) {
+          _checkUnauthorized(401, 'Sesi Anda telah berakhir. Silakan login ulang.');
         }
+        debugPrint('[ApiService] HTML response on PUT $url (HTTP ${response.statusCode})');
         throw ApiException(
-          'Server mengembalikan respons tidak valid (HTTP ${response.statusCode}).',
+          'Server mengembalikan respons tidak valid (HTTP ${response.statusCode}) pada ${url.host}${url.path}.',
           statusCode: response.statusCode,
+          isInvalidResponseFormat: true,
         );
       }
 
@@ -524,14 +564,22 @@ Future<Map<String, dynamic>> login(
       try {
         body = jsonDecode(response.body) as Map<String, dynamic>;
       } on FormatException {
+        final snippet = response.body.length > 180
+            ? response.body.substring(0, 180)
+            : response.body;
+        debugPrint('[ApiService] Non-JSON response on PUT $url (HTTP ${response.statusCode}): $snippet');
         throw ApiException(
-          'Format respons server tidak valid (bukan JSON). HTTP ${response.statusCode}.',
+          'Format respons server tidak valid (bukan JSON). HTTP ${response.statusCode} pada ${url.host}${url.path}.',
           statusCode: response.statusCode,
+          isInvalidResponseFormat: true,
         );
       }
 
+      _checkUnauthorized(response.statusCode, body['message']?.toString());
+
       if ((response.statusCode == 200 || response.statusCode == 201) &&
           body['success'] == true) {
+        await _sessionManager.touchOnlineActivity();
         return {
           'message': body['message'] ?? 'Lembar kendali berhasil diperbarui',
           'data': body['data'],
@@ -543,9 +591,11 @@ Future<Map<String, dynamic>> login(
         throw ApiException(errorMsg.toString(), statusCode: response.statusCode);
       }
     } on SocketException {
-      throw ApiException('Gagal terhubung ke server saat memperbarui lembar kendali.');
+      throw ApiException('Gagal terhubung ke server saat memperbarui lembar kendali.', isNetworkError: true);
     } on TimeoutException {
-      throw ApiException('Waktu koneksi habis saat memperbarui lembar kendali. Coba lagi.');
+      throw ApiException('Waktu koneksi habis saat memperbarui lembar kendali. Coba lagi.', isNetworkError: true);
+    } on http.ClientException {
+      throw ApiException('Koneksi jaringan terputus saat memperbarui lembar kendali.', isNetworkError: true);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Terjadi kesalahan saat edit kendali: $e');
@@ -560,13 +610,15 @@ Future<Map<String, dynamic>> login(
       final headers = await _getHeaders();
 
       final response = await _client.delete(url, headers: headers).timeout(const Duration(seconds: 15));
-      final Map<String, dynamic> body = jsonDecode(response.body);
+      Map<String, dynamic> body = {};
+      try {
+        body = jsonDecode(response.body) as Map<String, dynamic>;
+      } catch (_) {}
 
-      debugPrint('=== DELETE /api/v1/kendali/$kendaliId ===');
-      debugPrint('Status Code : ${response.statusCode}');
-      debugPrint('Response    : ${response.body}');
+      _checkUnauthorized(response.statusCode, body['message']?.toString());
 
       if (response.statusCode == 200 && body['success'] == true) {
+        await _sessionManager.touchOnlineActivity();
         return {
           'message': body['message'] ?? 'Lembar kendali berhasil dihapus',
         };
@@ -576,10 +628,10 @@ Future<Map<String, dynamic>> login(
       }
     } on SocketException {
       resetClient();
-      throw ApiException('Koneksi internet bermasalah saat menghapus lembar kendali.');
+      throw ApiException('Koneksi internet bermasalah saat menghapus lembar kendali.', isNetworkError: true);
     } on TimeoutException {
       resetClient();
-      throw ApiException('Waktu koneksi habis saat menghapus lembar kendali.');
+      throw ApiException('Waktu koneksi habis saat menghapus lembar kendali.', isNetworkError: true);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Terjadi kesalahan saat menghapus lembar kendali: $e');
@@ -601,9 +653,6 @@ Future<Map<String, dynamic>> login(
         'changes': changes,
       };
 
-      debugPrint('=== POST /api/v1/sync ===');
-      debugPrint('Payload size changes : ${changes.length}');
-
       final response = await _client
           .post(
             url,
@@ -612,11 +661,15 @@ Future<Map<String, dynamic>> login(
           )
           .timeout(const Duration(seconds: 45));
 
-      final Map<String, dynamic> body = jsonDecode(response.body);
+      Map<String, dynamic> body = {};
+      try {
+        body = jsonDecode(response.body) as Map<String, dynamic>;
+      } catch (_) {}
 
-      debugPrint('Status Code : ${response.statusCode}');
+      _checkUnauthorized(response.statusCode, body['message']?.toString());
 
       if (response.statusCode == 200 && body['success'] == true) {
+        await _sessionManager.touchOnlineActivity();
         return body['data'] as Map<String, dynamic>;
       } else {
         final errorMsg = body['message'] ?? 'Gagal melakukan sinkronisasi dengan server.';
@@ -624,10 +677,10 @@ Future<Map<String, dynamic>> login(
       }
     } on SocketException {
       resetClient();
-      throw ApiException('Tidak dapat terhubung ke server. Periksa koneksi internet Anda.');
+      throw ApiException('Tidak dapat terhubung ke server. Periksa koneksi internet Anda.', isNetworkError: true);
     } on TimeoutException {
       resetClient();
-      throw ApiException('Waktu sinkronisasi habis (timeout). Coba lagi nanti.');
+      throw ApiException('Waktu sinkronisasi habis (timeout). Coba lagi nanti.', isNetworkError: true);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException('Terjadi kesalahan sistem saat sync: $e');

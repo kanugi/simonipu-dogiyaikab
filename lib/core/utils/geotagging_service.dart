@@ -1,15 +1,14 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
-import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'date_formatter.dart';
 
-/// Hasil dari operasi geotagging
+/// Hasil dari operasi geotagging.
 class GeotagResult {
-  /// Path ke file foto BARU yang sudah ter-burn watermark.
-  /// Ini adalah file berbeda dari foto asli kamera.
   final String path;
   final bool hasLocation;
   final String? error;
@@ -23,36 +22,26 @@ class GeotagResult {
   bool get isSuccess => error == null;
 }
 
-/// Service untuk membakar (burn) watermark geotagging langsung ke PIKSEL foto.
-///
-/// ### Perbedaan penting:
-/// - **Preview watermark** (WatermarkPreview widget): hanya overlay di UI, TIDAK ada di file foto
-/// - **Burn watermark** (service ini): watermark ditulis langsung ke data piksel foto,
-///   sehingga siapapun yang membuka file foto akan melihat watermark tersebut —
-///   termasuk di database/server setelah di-upload
-///
-/// Output: file JPEG baru di temp directory dengan watermark ter-burn permanen.
-class GeotaggingService {
-  // ── Warna watermark (RGBA) ──────────────────────────────────────────────────
-  static final _colorWhite = img.ColorRgba8(255, 255, 255, 255);
-  static final _colorYellow = img.ColorRgba8(255, 214, 10, 255);
-  static final _colorGrey = img.ColorRgba8(200, 200, 200, 255);
-  static final _colorBg = img.ColorRgba8(0, 0, 0, 185);
-  static final _colorBlueLine = img.ColorRgba8(0, 122, 255, 255);
-  static final _colorGreen = img.ColorRgba8(52, 199, 89, 255);
+class _WatermarkWorkerOutput {
+  final String outPath;
+  final int width;
+  final int height;
+  final int sizeKb;
 
-  /// Burns watermark onto photo file at [imagePath].
-  ///
-  /// Proses:
-  /// 1. Baca bytes foto asli
-  /// 2. Decode JPEG → img.Image
-  /// 3. Auto-rotate EXIF (penting untuk foto kamera portrait/landscape)
-  /// 4. Render watermark banner ke piksel gambar
-  /// 5. Encode kembali ke JPEG
-  /// 6. Simpan ke file BARU di temp directory
-  /// 7. Return path file BARU (inilah yang dikirim ke API)
-  ///
-  /// Jika terjadi error, throw Exception (TIDAK diam-diam return foto asli).
+  const _WatermarkWorkerOutput({
+    required this.outPath,
+    required this.width,
+    required this.height,
+    required this.sizeKb,
+  });
+}
+
+/// Service untuk membakar watermark geotagging langsung ke piksel foto di background isolate.
+class GeotaggingService {
+  static const int _maxSidePx = 1280;
+  static const int _maxSizeBytes = 220 * 1024;
+
+  /// Membakar watermark geotag + waktu WIT secara non-blocking di [Isolate.run].
   static Future<GeotagResult> burnWatermark({
     required String imagePath,
     required String packageName,
@@ -63,111 +52,147 @@ class GeotaggingService {
     double? accuracy,
   }) async {
     final bool hasLocation = latitude != null && longitude != null;
+    final String timeStr = DateFormatter.formatWatermark(timestamp);
+    final String gpsStr = hasLocation
+        ? 'GPS: ${latitude.toStringAsFixed(6)}, ${longitude.toStringAsFixed(6)} (±${accuracy?.toStringAsFixed(1) ?? '?'}m)'
+        : 'GPS: Tidak tersedia';
 
-    debugPrint('=== GeotaggingService.burnWatermark ===');
+    final Directory tempDir = await getTemporaryDirectory();
+    final String outFilename = 'wm_${DateTime.now().millisecondsSinceEpoch}.jpg';
+    final String outPath = p.join(tempDir.path, outFilename);
+
+    debugPrint('=== GeotaggingService.burnWatermark (Isolate) ===');
     debugPrint('Input path  : $imagePath');
     debugPrint('hasLocation : $hasLocation');
-    if (hasLocation) {
-      debugPrint('GPS         : $latitude, $longitude (±${accuracy}m)');
-    }
 
-    // 1. Verifikasi file asli ada
+    final output = await Isolate.run(
+      () => _burnWatermarkWorker(
+        imagePath: imagePath,
+        outPath: outPath,
+        packageName: packageName,
+        kegiatanName: kegiatanName,
+        gpsStr: gpsStr,
+        timeStr: timeStr,
+        hasLocation: hasLocation,
+      ),
+    );
+
+    debugPrint(
+      'Output path : ${output.outPath} (${output.width}x${output.height}, ${output.sizeKb} KB)',
+    );
+    return GeotagResult(path: output.outPath, hasLocation: hasLocation);
+  }
+
+  /// Kompresi pengaman apabila burn watermark gagal agar ukuran foto tetap aman untuk upload/sync.
+  static Future<String> ensureSafeUploadSize(String imagePath) async {
+    final file = File(imagePath);
+    if (!file.existsSync()) return imagePath;
+    final len = await file.length();
+    if (len <= 500 * 1024) return imagePath;
+
+    final Directory tempDir = await getTemporaryDirectory();
+    final String outPath = p.join(
+      tempDir.path,
+      'cmp_${DateTime.now().millisecondsSinceEpoch}.jpg',
+    );
+    try {
+      return await Isolate.run(() {
+        final bytes = File(imagePath).readAsBytesSync();
+        img.Image? decoded = img.decodeImage(bytes);
+        if (decoded == null) return imagePath;
+        decoded = img.bakeOrientation(decoded);
+        if (decoded.width > _maxSidePx || decoded.height > _maxSidePx) {
+          decoded = decoded.width > decoded.height
+              ? img.copyResize(decoded, width: _maxSidePx)
+              : img.copyResize(decoded, height: _maxSidePx);
+        }
+        final encoded = _encodeUnderLimit(decoded);
+        File(outPath).writeAsBytesSync(encoded, flush: true);
+        return outPath;
+      });
+    } catch (_) {
+      return imagePath;
+    }
+  }
+
+  static _WatermarkWorkerOutput _burnWatermarkWorker({
+    required String imagePath,
+    required String outPath,
+    required String packageName,
+    required String kegiatanName,
+    required String gpsStr,
+    required String timeStr,
+    required bool hasLocation,
+  }) {
     final File originalFile = File(imagePath);
     if (!originalFile.existsSync()) {
       throw Exception('File foto tidak ditemukan: $imagePath');
     }
 
-    final int fileSizeKb = (await originalFile.length() / 1024).round();
-    debugPrint('File size   : ${fileSizeKb}KB');
-
-    // 2. Baca bytes
-    final Uint8List originalBytes = await originalFile.readAsBytes();
+    final Uint8List originalBytes = originalFile.readAsBytesSync();
     if (originalBytes.isEmpty) {
       throw Exception('File foto kosong: $imagePath');
     }
 
-    // 3. Decode gambar
     img.Image? image = img.decodeImage(originalBytes);
     if (image == null) {
       throw Exception(
         'Gagal decode gambar. Format tidak didukung atau file rusak: $imagePath',
       );
     }
-    debugPrint('Decoded     : ${image.width}x${image.height}');
 
-    // 4. Auto-rotate berdasarkan EXIF orientation
     image = img.bakeOrientation(image);
-    debugPrint('After rotate: ${image.width}x${image.height}');
 
-    // Downscale jika resolusi gambar terlalu besar (max side 1280px untuk proteksi RAM HP < 200KB)
-    const int maxDimension = 1280;
-    if (image.width > maxDimension || image.height > maxDimension) {
-      if (image.width > image.height) {
-        image = img.copyResize(image, width: maxDimension);
-      } else {
-        image = img.copyResize(image, height: maxDimension);
-      }
-      debugPrint('Resized to  : ${image.width}x${image.height}');
+    if (image.width > _maxSidePx || image.height > _maxSidePx) {
+      image = image.width > image.height
+          ? img.copyResize(image, width: _maxSidePx)
+          : img.copyResize(image, height: _maxSidePx);
     }
 
-    // 5. Siapkan teks watermark
-    final String timeStr = DateFormatter.formatWatermark(timestamp);
-    final String gpsStr = hasLocation
-        ? 'GPS: ${latitude.toStringAsFixed(6)}, ${longitude.toStringAsFixed(6)}  ±${accuracy?.toStringAsFixed(1) ?? '?'}m'
-        : 'GPS: Tidak tersedia';
-    final String truncatedPkg = _truncate(packageName, 52);
-    final String truncatedKeg = _truncate(kegiatanName, 52);
-
-    // 6. Render watermark banner ke piksel
     _renderWatermark(
       image: image,
-      packageName: truncatedPkg,
-      kegiatanName: truncatedKeg,
+      packageName: packageName,
+      kegiatanName: kegiatanName,
       gpsStr: gpsStr,
       timeStr: timeStr,
       hasLocation: hasLocation,
     );
 
-    // 7. Encode ke JPEG dengan target ukuran di bawah 200 KB (204,800 bytes)
-    const int maxSizeBytes = 200 * 1024; // Maksimum 200 KB
-    int quality = 75;
-    Uint8List outputBytes = img.encodeJpg(image, quality: quality);
-    debugPrint('Initial encode (q$quality): ${(outputBytes.length / 1024).round()}KB');
-
-    // Kompresi iteratif jika file masih > 200 KB
-    while (outputBytes.length > maxSizeBytes && quality > 35) {
-      quality -= 10;
-      outputBytes = img.encodeJpg(image, quality: quality);
-      debugPrint('Compressed (q$quality): ${(outputBytes.length / 1024).round()}KB');
-    }
-
-    // Jika sudah quality 35 namun masih > 200 KB, downscale dimensi gambar 80% dan re-encode
-    if (outputBytes.length > maxSizeBytes) {
-      final int newWidth = (image.width * 0.8).toInt();
-      image = img.copyResize(image, width: newWidth);
-      outputBytes = img.encodeJpg(image, quality: 65);
-      debugPrint('Downscaled resize to ${image.width}x${image.height}: ${(outputBytes.length / 1024).round()}KB');
-    }
-
-    // 8. Simpan ke temp directory (file BARU — foto asli tidak diubah)
-    final Directory tempDir = await getTemporaryDirectory();
-    final String outFilename = 'wm_${DateTime.now().millisecondsSinceEpoch}.jpg';
-    final String outPath = p.join(tempDir.path, outFilename);
+    final Uint8List outputBytes = _encodeUnderLimit(image);
     final File outFile = File(outPath);
-    await outFile.writeAsBytes(outputBytes, flush: true);
+    outFile.writeAsBytesSync(outputBytes, flush: true);
 
-    // Verifikasi file output ada dan tidak kosong
-    if (!outFile.existsSync() || await outFile.length() == 0) {
+    if (!outFile.existsSync() || outFile.lengthSync() == 0) {
       throw Exception('Gagal menyimpan foto ber-watermark ke: $outPath');
     }
 
-    debugPrint('Output path : $outPath ✅ (${(outputBytes.length / 1024).round()} KB)');
-    debugPrint('=======================================');
-
-    return GeotagResult(path: outPath, hasLocation: hasLocation);
+    return _WatermarkWorkerOutput(
+      outPath: outPath,
+      width: image.width,
+      height: image.height,
+      sizeKb: (outputBytes.length / 1024).round(),
+    );
   }
 
-  // ── Render watermark banner ke piksel image ──────────────────────────────────
+  static Uint8List _encodeUnderLimit(img.Image image) {
+    var current = image;
+    int quality = 78;
+    Uint8List outputBytes = img.encodeJpg(current, quality: quality);
+
+    while (outputBytes.length > _maxSizeBytes && quality > 38) {
+      quality -= 10;
+      outputBytes = img.encodeJpg(current, quality: quality);
+    }
+
+    if (outputBytes.length > _maxSizeBytes) {
+      final int newWidth = (current.width * 0.8).toInt();
+      current = img.copyResize(current, width: newWidth);
+      outputBytes = img.encodeJpg(current, quality: 68);
+    }
+
+    return outputBytes;
+  }
+
   static void _renderWatermark({
     required img.Image image,
     required String packageName,
@@ -176,102 +201,144 @@ class GeotaggingService {
     required String timeStr,
     required bool hasLocation,
   }) {
+    final colorWhite = img.ColorRgba8(255, 255, 255, 255);
+    final colorYellow = img.ColorRgba8(255, 214, 10, 255);
+    final colorGrey = img.ColorRgba8(225, 228, 232, 255);
+    final colorBg = img.ColorRgba8(0, 0, 0, 195);
+    final colorBlueLine = img.ColorRgba8(0, 122, 255, 255);
+    final colorGreen = img.ColorRgba8(52, 199, 89, 255);
+
     final int imgW = image.width;
     final int imgH = image.height;
 
-    // Gunakan font 14px untuk gambar apapun ukurannya
-    // arial14 lebih kecil tapi tetap terbaca
-    final font = img.arial14;
-    final int lineH = 14;
-    final int pad = 9;
+    final bool useLargeFont = imgW >= 680;
+    final font = useLargeFont ? img.arial24 : img.arial14;
+    final int lineH = useLargeFont ? 27 : 16;
+    final int pad = useLargeFont ? 14 : 9;
+    final int approxCharPx = useLargeFont ? 13 : 8;
 
-    // Baris: brand, paket, kegiatan, gps, waktu = 5 baris
     const int numLines = 5;
     final int bannerH = numLines * lineH + pad * 2;
-    final int bannerTop = imgH - bannerH - 10;
-    final int bannerLeft = 10;
-    final int bannerRight = imgW - 10;
+    final int margin = useLargeFont ? 14 : 10;
+    final int bannerTop = math.max(0, imgH - bannerH - margin);
+    final int bannerLeft = margin;
+    final int bannerRight = imgW - margin;
     final int bannerWidth = bannerRight - bannerLeft;
 
-    // Background semi-transparan
+    final int maxChars =
+        ((bannerWidth - pad * 2 - 12) / approxCharPx).floor().clamp(28, 78);
+    final String truncatedPkg = _truncate(packageName, math.max(16, maxChars - 7));
+    final String truncatedKeg = _truncate(kegiatanName, math.max(16, maxChars - 10));
+
     _blendRect(
       image,
-      x1: bannerLeft, y1: bannerTop,
-      x2: bannerRight, y2: imgH - 10,
-      color: _colorBg,
+      x1: bannerLeft,
+      y1: bannerTop,
+      x2: bannerRight,
+      y2: imgH - margin,
+      color: colorBg,
     );
 
-    // Aksen garis kiri biru
     _blendRect(
       image,
-      x1: bannerLeft, y1: bannerTop,
-      x2: bannerLeft + 3, y2: imgH - 10,
-      color: _colorBlueLine,
+      x1: bannerLeft,
+      y1: bannerTop,
+      x2: bannerLeft + (useLargeFont ? 5 : 3),
+      y2: imgH - margin,
+      color: colorBlueLine,
     );
 
-    // Separator line tipis
     _blendRect(
       image,
       x1: bannerLeft + pad,
-      y1: bannerTop + lineH + pad - 1,
-      x2: bannerLeft + (bannerWidth * 0.7).toInt(),
-      y2: bannerTop + lineH + pad,
-      color: img.ColorRgba8(255, 255, 255, 60),
+      y1: bannerTop + lineH + pad - 2,
+      x2: bannerLeft + (bannerWidth * 0.72).toInt(),
+      y2: bannerTop + lineH + pad - 1,
+      color: img.ColorRgba8(255, 255, 255, 70),
     );
 
-    int tx = bannerLeft + pad;
+    final int tx = bannerLeft + pad + (useLargeFont ? 4 : 2);
     int ty = bannerTop + pad;
 
-    // Baris 1: Brand header (putih tebal)
-    img.drawString(image,
+    img.drawString(
+      image,
       'DINAS PUPR KAB. DOGIYAI | SIMONI PU',
-      font: font, x: tx, y: ty, color: _colorWhite);
+      font: font,
+      x: tx,
+      y: ty,
+      color: colorWhite,
+    );
     ty += lineH;
 
-    // Baris 2: Nama Paket
-    img.drawString(image,
-      'PAKET: $packageName',
-      font: font, x: tx, y: ty, color: _colorWhite);
+    img.drawString(
+      image,
+      'PAKET: $truncatedPkg',
+      font: font,
+      x: tx,
+      y: ty,
+      color: colorWhite,
+    );
     ty += lineH;
 
-    // Baris 3: Kegiatan
-    img.drawString(image,
-      'KEGIATAN: $kegiatanName',
-      font: font, x: tx, y: ty, color: _colorGrey);
+    img.drawString(
+      image,
+      'KEGIATAN: $truncatedKeg',
+      font: font,
+      x: tx,
+      y: ty,
+      color: colorGrey,
+    );
     ty += lineH;
 
-    // Baris 4: GPS (kuning jika ada, abu jika tidak)
-    img.drawString(image,
+    img.drawString(
+      image,
       gpsStr,
-      font: font, x: tx, y: ty,
-      color: hasLocation ? _colorYellow : _colorGrey);
+      font: font,
+      x: tx,
+      y: ty,
+      color: hasLocation ? colorYellow : colorGrey,
+    );
     ty += lineH;
 
-    // Baris 5: Waktu
-    img.drawString(image,
+    img.drawString(
+      image,
       'WAKTU: $timeStr',
-      font: font, x: tx, y: ty, color: _colorGrey);
+      font: font,
+      x: tx,
+      y: ty,
+      color: colorGrey,
+    );
 
-    // Badge GPS aktif (pojok kanan atas banner)
     if (hasLocation) {
-      const badgeText = ' GPS ';
-      final badgeX = bannerRight - 42;
-      final badgeY = bannerTop + 5;
-      _blendRect(image,
-        x1: badgeX, y1: badgeY,
-        x2: badgeX + 38, y2: badgeY + 14,
-        color: _colorGreen);
-      img.drawString(image, badgeText,
-        font: img.arial14, x: badgeX + 2, y: badgeY + 1,
-        color: _colorWhite);
+      final int badgeW = useLargeFont ? 64 : 38;
+      final int badgeH = useLargeFont ? 24 : 14;
+      final int badgeX = bannerRight - badgeW - (useLargeFont ? 10 : 5);
+      final int badgeY = bannerTop + (useLargeFont ? 10 : 5);
+      _blendRect(
+        image,
+        x1: badgeX,
+        y1: badgeY,
+        x2: badgeX + badgeW,
+        y2: badgeY + badgeH,
+        color: colorGreen,
+      );
+      img.drawString(
+        image,
+        ' GPS ',
+        font: font,
+        x: badgeX + (useLargeFont ? 4 : 2),
+        y: badgeY + (useLargeFont ? 1 : 0),
+        color: colorWhite,
+      );
     }
   }
 
-  // ── Alpha-blended rectangle ─────────────────────────────────────────────────
   static void _blendRect(
     img.Image image, {
-    required int x1, required int y1,
-    required int x2, required int y2,
+    required int x1,
+    required int y1,
+    required int x2,
+    required int y2,
     required img.Color color,
   }) {
     final int left = math.min(x1, x2).clamp(0, image.width - 1);
@@ -291,9 +358,8 @@ class GeotaggingService {
     }
   }
 
-  // ── Truncate text ───────────────────────────────────────────────────────────
   static String _truncate(String text, int max) {
     if (text.length <= max) return text;
-    return '${text.substring(0, max - 3)}...';
+    return '${text.substring(0, math.max(0, max - 3))}...';
   }
 }
